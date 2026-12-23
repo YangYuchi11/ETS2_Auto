@@ -1,0 +1,19 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 运行产物
+records/
+*.log
+*.jsonl
+
+# 本地大文件 / 下载缓存 / 便携工具(不入库)
+_downloads/
+_tools/
+
+# 第三方下载压缩包(README 第 1 步 fetch_deps.py 可重新拉取)
+ETS2_AutoPilot/vendor/trucktel/*.zip
+
+# 旧版打包文件(已移到 _downloads)
+ETS2_AutoPilot.zip

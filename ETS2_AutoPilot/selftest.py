@@ -1,0 +1,886 @@
+"""离线自检:不需要游戏、不需要插件、不需要地图数据。
+
+  python selftest.py
+
+覆盖坐标系约定、纯跟踪、曲率限速、红绿灯/道闸、跟车、融合决策、
+地图加载与 parser 轴交换转换。全部通过再上车。
+"""
+
+import copy
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+
+import control
+import ets2io as io
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = io.load_config()
+PASS = FAIL = 0
+
+
+def ck(label, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  PASS  %-48s %s" % (label, extra))
+    else:
+        FAIL += 1
+        print("  FAIL  %-48s %s" % (label, extra))
+
+
+def near(a, b, eps=1e-6):
+    return abs(a - b) < eps
+
+
+def pts_straight(n=80, dist0=1000.0):
+    return [(0.0, -float(i), dist0 - i) for i in range(n)]
+
+
+def state(x=0.0, z=0.0, h=0.0, speed=10.0, limit=25.0, paused=False):
+    return {"truck.world.placement": [x, 0.0, z, h], "truck.speed": speed,
+            "truck.navigation.speed.limit": limit, "frame.paused": paused}
+
+
+def sem(lon, lat=0.0, typ=io.TYPE_LIGHT, st=io.LIGHT_RED, trem=5.0, sid=1):
+    """ego 在原点朝北:前方 lon -> z=-lon;右侧 lat -> x=+lat。"""
+    return {"x": lat, "y": 0.0, "z": -lon, "q": (1.0, 0, 0, 0),
+            "type": typ, "state": st, "time": trem, "id": sid}
+
+
+def veh(lon, lat=0.0, speed=10.0, length=8.0, q=(1.0, 0, 0, 0), vid=1, trailers=()):
+    return {"x": lat, "y": 0.0, "z": -lon, "q": q, "w": 2.5, "h": 3.0,
+            "len": length, "speed": speed, "accel": 0.0, "id": vid, "is_tmp": False,
+            "trailers": list(trailers)}
+
+
+def trailer(lon, lat=0.0, length=12.0, q=(1.0, 0, 0, 0)):
+    return {"x": lat, "y": 0.0, "z": -lon, "q": q, "w": 2.5, "len": length}
+
+
+Q_NORTH = (1.0, 0.0, 0.0, 0.0)
+Q_SOUTH = (0.0, 0.0, 1.0, 0.0)      # 绕 Y 转 180°
+
+
+def main():
+    print("=" * 78)
+    print("A. 坐标系与几何")
+    print("=" * 78)
+    for h, want, name in ((0.0, (0, -1), "北"), (0.25, (-1, 0), "西"),
+                          (0.5, (0, 1), "南"), (0.75, (1, 0), "东")):
+        fx, fz = io.heading_forward_xz(h)
+        ck("heading %.2f = %s" % (h, name), near(fx, want[0], 1e-9) and near(fz, want[1], 1e-9),
+           "(%.3f,%.3f)" % (fx, fz))
+
+    lon, lat = io.to_ego(0, 0, 0.0, 10, 0)
+    ck("朝北/目标在东 -> lat>0 lon≈0", lat > 9.9 and near(lon, 0, 1e-9), "lon=%.2f lat=%.2f" % (lon, lat))
+    lon, lat = io.to_ego(0, 0, 0.0, 0, -10)
+    ck("朝北/目标在北 -> lon>0 lat≈0", lon > 9.9 and near(lat, 0, 1e-9), "lon=%.2f lat=%.2f" % (lon, lat))
+
+    fx, fz = io.quat_forward_xz(Q_NORTH)
+    ck("单位四元数朝北", near(fx, 0, 1e-9) and near(fz, -1, 1e-9), "(%.2f,%.2f)" % (fx, fz))
+    fx, fz = io.quat_forward_xz(Q_SOUTH)
+    ck("绕Y180°朝南", near(fx, 0, 1e-9) and near(fz, 1, 1e-9), "(%.2f,%.2f)" % (fx, fz))
+
+    st = CFG["steering"]
+    s, k = control.pure_pursuit(0, 0, 0.0, 0, -20, st)
+    ck("直行不转向", near(s, 0, 1e-9), "steer=%.4f" % s)
+    s, k = control.pure_pursuit(0, 0, 0.0, 10, -20, st)
+    ck("右弯 曲率>0", k > 0, "k=%.4f" % k)
+    ck("右弯 转向<0", s < 0, "steer=%.4f" % s)
+    s, k = control.pure_pursuit(0, 0, 0.0, -10, -20, st)
+    ck("左弯 转向>0", s > 0, "steer=%.4f" % s)
+    for h, tgt in ((0.75, (20, 0)), (0.5, (0, 20)), (0.25, (-20, 0))):
+        s, _ = control.pure_pursuit(0, 0, h, tgt[0], tgt[1], st)
+        ck("heading %.2f 正前方不转向" % h, near(s, 0, 1e-9), "steer=%.4f" % s)
+
+    pts = pts_straight()
+    px, pz = control.lookahead_point(pts, 0, 10.0)
+    ck("前视选点 10m", near(pz, -10.0) and near(px, 0.0), "(%.2f,%.2f)" % (px, pz))
+    p2 = [(0.0, 0.0, 9.0), (0.0, -4.0, 5.0), (0.0, -12.0, 0.0)]
+    px, pz = control.lookahead_point(p2, 0, 6.0)
+    ck("前视选点跨段插值", near(pz, -6.0), "(%.2f,%.2f)" % (px, pz))
+    ck("直线曲率≈0", control.max_curvature_ahead(pts, 0, 45.0) < 1e-6)
+    R = 50.0
+    arc = [(R * math.sin(i * 0.02), -R * math.cos(i * 0.02), 1000.0 - i) for i in range(60)]
+    kk = control.max_curvature_ahead(arc, 0, 45.0)
+    ck("R=50m 圆弧曲率≈0.02", abs(kk - 1 / R) < 2e-3, "k=%.5f" % kk)
+
+    # 路线项从"下一个节点"开始(ETS2LA 路线共享内存语义):车在 pts[0] 后方的同一路段上
+    ahead = [(1.5, -43.0, 927.0), (1.5, -79.0, 819.0),
+             (1.5, -115.0, 716.0), (1.5, -150.0, 600.0)]
+    cfg0 = copy.deepcopy(CFG)
+    cfg0["route"]["lane_offset_m"] = 0.0
+    r_a = control.plan(state(speed=10.0), ahead, [], [], cfg0)
+    ck("进近段:车在首节点后方不算偏航",
+       r_a["bind"] != "安全停车" and r_a["off_m"] is not None and r_a["off_m"] < 2.0,
+       "bind=%s off=%s" % (r_a["bind"], r_a["off_m"]))
+    ck("进近段:剩余距离接上车到首节点",
+       r_a["remaining_m"] is not None and abs(r_a["remaining_m"] - 970.0) < 1.0,
+       "rem=%s" % r_a["remaining_m"])
+    ck("进近段:直线路段转向接近 0", abs(r_a["steer"]) < 0.06, "steer=%.4f" % r_a["steer"])
+    r_b = control.plan(state(x=15.0, speed=10.0), ahead, [], [], cfg0)
+    ck("真偏航仍在进近判定外 -> 安全停车", r_b["bind"] == "安全停车", r_b["tag"])
+    r_c = control.plan(state(h=0.5, speed=10.0), ahead, [], [], cfg0)
+    ck("朝向相反不接虚拟首点 -> 安全停车", r_c["bind"] == "安全停车", r_c["tag"])
+
+    # 车道偏移:道路中线(节点) -> 右车道中心(+x = 朝北时的右侧)
+    sh = control.lane_shift(pts_straight(), 2.0)
+    ck("车道偏移:向右平移 2m", all(near(q[0], 2.0) and near(q[1], -float(i)) for i, q in enumerate(sh)),
+       "(%.2f,%.2f)" % (sh[0][0], sh[0][1]))
+    ck("车道偏移:dist 字段保留", sh[10][2] == pts_straight()[10][2])
+    shn = control.lane_shift(pts_straight(), -2.0)
+    ck("车道偏移:负值向左", all(near(q[0], -2.0) for q in shn))
+    # 车在道路中线上,路线先按车道偏移右移 2m 后,应往右打方向(steer<0)并报告约 2m 偏离
+    raw_ahead = [(0.0, -43.0, 927.0), (0.0, -79.0, 819.0),
+                 (0.0, -115.0, 716.0), (0.0, -150.0, 600.0)]
+    r_l = control.plan(state(speed=10.0), control.lane_shift(raw_ahead, 2.0), [], [], CFG)
+    ck("车道偏移:往右车道修正(off≈2m, steer<0)",
+       r_l["bind"] != "安全停车" and abs(r_l["off_m"] - 2.0) < 0.2 and r_l["steer"] < -0.01,
+       "off=%.2f steer=%.4f" % (r_l["off_m"], r_l["steer"]))
+
+    # 按道路车道数据的逐段偏移(map_lanes.json):1->2 北向右移 2m,2->3 东向右移 7.25m
+    lanes = {(1, 2): (2.0, 5.0), (2, 3): (7.25, 7.25)}
+    tab2 = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -100.0), 3: (100.0, 0.0, -100.0)}
+    rp3 = io.route_points([(1, 200.0, 0.0), (2, 100.0, 0.0), (3, 0.0, 0.0)], tab2,
+                          lanes=lanes, fallback_offset=2.0)
+    ck("逐段车道偏移:北向 2m / 东向 7.25m 斜接",
+       near(rp3[0][0], 2.0) and near(rp3[0][1], 0.0) and near(rp3[1][0], 2.0)
+       and near(rp3[1][1], -92.75) and near(rp3[2][0], 100.0) and near(rp3[2][1], -92.75)
+       and rp3[1][2] == 100.0,
+       "p1=(%.2f,%.2f) p2=(%.2f,%.2f) p3=(%.2f,%.2f)" % (
+           rp3[0][0], rp3[0][1], rp3[1][0], rp3[1][1], rp3[2][0], rp3[2][1]))
+    rp_rev = io.route_points([(2, 100.0, 0.0), (1, 200.0, 0.0)], tab2, lanes=lanes,
+                             fallback_offset=2.0)
+    ck("逐段车道偏移:反向走用 rev 偏移(5m 向左)",
+       near(rp_rev[0][0], -5.0) and near(rp_rev[1][0], -5.0),
+       "(%.2f,%.2f)" % (rp_rev[0][0], rp_rev[1][0]))
+    tab3 = {4: (0.0, 0.0, 0.0), 5: (0.0, 0.0, -100.0)}
+    rp_fb = io.route_points([(4, 100.0, 0.0), (5, 0.0, 0.0)], tab3, lanes={},
+                            fallback_offset=1.5)
+    ck("逐段车道偏移:查不到的段用 fallback", near(rp_fb[0][0], 1.5) and near(rp_fb[1][0], 1.5),
+       "(%.2f,%.2f)" % (rp_fb[0][0], rp_fb[1][0]))
+    # 路线首节点是分隔路中线上的路口节点:按车实际驶来的那条路的偏移摆正首点
+    tab4 = {1: (0.0, 0.0, 50.0), 10: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -50.0)}
+    lanes4 = {(1, 10): (7.25, 7.25)}
+    adj4 = io.build_lane_adjacency(lanes4)
+    r_in = io.route_points([(10, 200.0, 0.0), (2, 100.0, 0.0)], tab4, lanes=lanes4,
+                           fallback_offset=2.0, adj=adj4, ego=(0.0, 50.0, 0.0))
+    ck("首节点按驶入道路摆正(分隔路右偏 7.25)",
+       near(r_in[0][0], 7.25) and near(r_in[0][1], 0.0), "(%.2f,%.2f)" % (r_in[0][0], r_in[0][1]))
+    r_in2 = io.route_points([(10, 200.0, 0.0), (2, 100.0, 0.0)], tab4, lanes=lanes4,
+                            fallback_offset=2.0, adj=adj4, ego=(0.0, 50.0, 0.5))
+    ck("首点摆正:朝向相反不误用入射道路",
+       near(r_in2[0][0], 2.0), "(%.2f,%.2f)" % (r_in2[0][0], r_in2[0][1]))
+    r_in3 = io.route_points([(10, 200.0, 0.0), (2, 100.0, 0.0)], tab4, lanes=lanes4,
+                            fallback_offset=2.0, adj=adj4, ego=(0.0, 300.0, 0.0))
+    ck("首点摆正:车离得太远不误用",
+       near(r_in3[0][0], 2.0), "(%.2f,%.2f)" % (r_in3[0][0], r_in3[0][1]))
+
+    # 路口真实导向线(turns):整段替换直线弦,几何已是车道中心不再加偏移,dist 按弧长插值
+    turns_t = {(1, 2): [(0.0, 0.0), (6.0, -8.0), (6.0, -40.0)]}
+    tab5 = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -40.0)}
+    rp_t = io.route_points([(1, 100.0, 0.0), (2, 0.0, 0.0)], tab5, lanes=lanes,
+                           fallback_offset=2.0, turns=turns_t)
+    ck("路口导向线:turns 稠密点替换直线弦且不再偏移",
+       len(rp_t) == 3 and near(rp_t[0][0], 0.0) and near(rp_t[1][0], 6.0)
+       and near(rp_t[1][1], -8.0) and near(rp_t[2][1], -40.0),
+       "n=%d %s" % (len(rp_t), [(round(p[0], 1), round(p[1], 1)) for p in rp_t]))
+    ck("路口导向线:dist 按弧长插值",
+       near(rp_t[1][2], 100.0 - 100.0 * 10.0 / 42.0, 1e-3) and rp_t[-1][2] == 0.0,
+       "mid=%.2f end=%.2f" % (rp_t[1][2], rp_t[-1][2]))
+
+    # 弯曲道路样条(curves):按行驶方向反向取用并施加本方向右车道偏移
+    curves_t = {(4, 3): [(0.0, -20.0), (4.0, -10.0), (0.0, 0.0)]}   # 存的是 4->3
+    tab6 = {3: (0.0, 0.0, 0.0), 4: (0.0, 0.0, -20.0)}
+    lanes6 = {(3, 4): (2.0, 5.0)}
+    rp_c = io.route_points([(3, 100.0, 0.0), (4, 0.0, 0.0)], tab6, lanes=lanes6,
+                           fallback_offset=0.0, turns={}, curves=curves_t)
+    ck("弯曲道路样条:反向取用 + 右偏移 2m",
+       len(rp_c) == 3 and near(rp_c[0][0], 1.857, 0.02) and near(rp_c[0][1], 0.743, 0.02)
+       and near(rp_c[1][0], 6.157, 0.05) and near(rp_c[2][0], 1.857, 0.02)
+       and near(rp_c[2][1], -20.743, 0.02),
+       "n=%d %s" % (len(rp_c), [(round(p[0], 2), round(p[1], 2)) for p in rp_c]))
+
+    # 稀疏路线节点:两节点间距 95m,车走到中间(离最近节点 32m)不能误报偏离
+    sparse = [(0.0, -43.0, 927.0), (0.0, -138.0, 608.0), (0.0, -200.0, 324.0),
+              (0.0, -260.0, 0.0)]
+    r_sp = control.plan(state(z=-100.0, speed=10.0), sparse, [], [], cfg0)
+    ck("稀疏路线段中间不算偏航", r_sp["bind"] != "安全停车" and r_sp["off_m"] < 0.1,
+       "bind=%s off=%s" % (r_sp["bind"], r_sp["off_m"]))
+    ck("稀疏路线段剩余距离按投影插值",
+       r_sp["remaining_m"] is not None and abs(r_sp["remaining_m"] - (927.0 - 0.6 * 319.0)) < 3.0,
+       "rem=%.1f" % (r_sp["remaining_m"] or -1))
+    r_sp2 = control.plan(state(x=2.0, z=-100.0, speed=10.0), control.lane_shift(sparse, 2.0),
+                         [], [], CFG)
+    ck("稀疏路线段+车道偏移:车在右车道中心 off≈0",
+       r_sp2["bind"] != "安全停车" and r_sp2["off_m"] < 0.1 and abs(r_sp2["steer"]) < 0.03,
+       "off=%.2f steer=%.4f" % (r_sp2["off_m"], r_sp2["steer"]))
+    r_sp3 = control.plan(state(x=40.0, z=-100.0, speed=10.0), sparse, [], [], cfg0)
+    ck("稀疏路线段:真横向偏离仍刹停", r_sp3["bind"] == "安全停车", r_sp3["tag"])
+
+    # 稠密轨迹点数 > 旧 search_near(60):车在路线后段(第 100 个点附近)仍要能投影到
+    dense = [(0.0, -2.0 * i, 240.0 - 2.0 * i) for i in range(120)]
+    r_dn = control.plan(state(z=-200.0, speed=5.0), dense, [], [], cfg0)
+    ck("稠密轨迹后段(>60 点)仍能定位不误报偏离",
+       r_dn["bind"] != "安全停车" and r_dn["off_m"] is not None and r_dn["off_m"] < 0.1,
+       "bind=%s off=%s" % (r_dn["bind"], r_dn["off_m"]))
+    # 已到终点附近(在终点外 10m,≤arrive_m):不再报偏离,而是终点停稳
+    end_line = [(0.0, -float(i), max(0.0, 40.0 - i)) for i in range(41)]
+    r_past = control.plan(state(z=-50.0, speed=0.0), end_line, [], [], cfg0)
+    ck("超过终点 ≤arrive_m:按终点停稳而非偏离报警",
+       r_past["bind"] == "安全停车" or ("终点" in (r_past["tag"] or "") and r_past["v_target"] == 0.0
+                                      and r_past["brake"] > 0),
+       "%s | %s" % (r_past["tag"], r_past["bind"]))
+    r_far = control.plan(state(z=-130.0, speed=0.0), end_line, [], [], cfg0)
+    ck("超过终点 >arrive_m:仍按偏离刹停", r_far["bind"] == "安全停车" and "偏离" in r_far["tag"],
+       r_far["tag"])
+    # 朝向校验:车头反了/垂直路线时不能给油打满方向乱转,要刹停交还
+    r_opp = control.plan(state(h=0.5, speed=5.0), pts_straight(), [], [], cfg0)
+    ck("车头与路线反向:刹停并提示接管",
+       r_opp["bind"] == "安全停车" and r_opp["throttle"] == 0.0 and "朝向" in r_opp["tag"],
+       r_opp["tag"])
+    r_perp = control.plan(state(h=0.75, speed=0.0), pts_straight(), [], [], cfg0)
+    ck("车头与路线垂直:刹停不原地打满",
+       r_perp["bind"] == "安全停车" and r_perp["steer"] == 0.0 and "朝向" in r_perp["tag"],
+       r_perp["tag"])
+    r_okh = control.plan(state(h=0.02, speed=5.0), pts_straight(), [], [], cfg0)
+    ck("小角度朝向偏差(<60°)仍可正常循迹", r_okh["bind"] != "安全停车", r_okh["tag"])
+    # 节点衔接处有几米的小反向连接段时,朝向校验应看前方 6m 切线,不能误报方向反了
+    stub = [(0.0, 0.0, 100.0), (2.0, -1.0, 99.0), (0.0, -10.0, 90.0),
+            (0.0, -40.0, 60.0), (0.0, -70.0, 30.0)]
+    r_stub = control.plan(state(speed=5.0), stub, [], [], cfg0)
+    ck("短连接段不误判朝向", r_stub["bind"] != "安全停车" and "朝向" not in r_stub["tag"],
+       r_stub["tag"])
+    # 路线缓存过期:游戏导航剩余距离与缓存路线剩余距离对不上 -> 刹停并提示重启刷新
+    st_stale = state(speed=5.0)
+    st_stale["truck.navigation.distance"] = 1000.0
+    r_st = control.plan(st_stale, pts_straight(), [], [], cfg0)
+    ck("路线缓存过期:游戏剩余 1000m vs 缓存 ~1000m 不误报?" , "过期" not in r_st["tag"], r_st["tag"])
+    st_stale2 = state(speed=5.0)
+    st_stale2["truck.navigation.distance"] = 400.0
+    r_st2 = control.plan(st_stale2, [(0.0, -float(i), 200.0 - i) for i in range(80)], [], [], cfg0)
+    ck("路线缓存过期:标注差异 >80m 且 >30% -> 刹停提示",
+       r_st2["bind"] == "安全停车" and "过期" in r_st2["tag"], r_st2["tag"])
+
+    # 终点停车:剩余 60m 内按 √(2ad) 降到 0,剩余 0 时目标 0 并保持制动
+    end20 = [(0.0, -float(i), max(0.0, 20.0 - i)) for i in range(40)]
+    end5 = [(0.0, -float(i), max(0.0, 5.0 - i)) for i in range(40)]
+    end0 = [(0.0, -float(i), 0.0) for i in range(40)]
+    r_a20 = control.plan(state(speed=10.0), end20, [], [], cfg0)
+    r_a5 = control.plan(state(speed=10.0), end5, [], [], cfg0)
+    r_a0 = control.plan(state(speed=0.0), end0, [], [], cfg0)
+    ck("终点减速:20m 目标≈√(2ad)", abs(r_a20["v_target"] - math.sqrt(2 * 1.5 * 20.0)) < 0.1
+       and "终点" in r_a20["tag"], "v=%.2f %s" % (r_a20["v_target"], r_a20["bind"]))
+    ck("终点减速:越近目标越低", r_a5["v_target"] < r_a20["v_target"] and r_a5["v_target"] > 0,
+       "5m=%.2f 20m=%.2f" % (r_a5["v_target"], r_a20["v_target"]))
+    ck("终点到达:目标 0 并保持制动",
+       r_a0["v_target"] == 0.0 and r_a0["brake"] > 0 and "终点" in r_a0["tag"],
+       "v=%.2f brake=%.2f %s" % (r_a0["v_target"], r_a0["brake"], r_a0["tag"]))
+
+    # 急转限速:稀疏长路段上的 45° 路口弯,外接圆会误算成缓弯;现在按转角给保守半径并提前减速
+    turn_pts = [(0.0, 0.0, 100.0), (0.0, -20.0, 80.0), (14.0, -34.0, 40.0), (30.0, -40.0, 0.0)]
+    v_now, d_sh = control.curve_speed_limit(turn_pts, 0, CFG["speed"])
+    ck("急转限速:45° 弯按转角取保守半径并考虑刹车距离",
+       d_sh is not None and abs(d_sh - 20.0) < 0.1 and 9.7 < v_now < 10.8,
+       "v_now=%.2f m/s d_sharp=%.1f" % (v_now, d_sh or -1))
+    r_turn = control.plan(state(speed=13.9, limit=25.0), turn_pts, [], [], cfg0)
+    ck("急转限速:50km/h 接近 45° 弯提前压到约 37km/h",
+       r_turn["bind"] == "弯道" and 9.7 < r_turn["v_target"] < 10.8,
+       "v=%.1fkm/h %s" % (r_turn["v_target"] * 3.6, r_turn["bind"]))
+
+    print("=" * 78)
+    print("B. 红绿灯 / 道闸")
+    print("=" * 78)
+    LC = CFG["traffic_light"]
+    v, why = control.light_speed_limit([sem(30)], 0, 0, 0.0, LC)
+    ck("前方30m红灯 -> 限速", v < CFG["speed"]["cap_mps"] and why, "%.1fkm/h %s" % (v * 3.6, why))
+    v0, _ = control.light_speed_limit([sem(3)], 0, 0, 0.0, LC)
+    ck("红灯已在停车线内 -> 0", v0 == 0.0, "%.2f" % v0)
+    v1, _ = control.light_speed_limit([sem(50)], 0, 0, 0.0, LC)
+    v2, _ = control.light_speed_limit([sem(20)], 0, 0, 0.0, LC)
+    ck("越近限速越低", v2 < v1, "%.1f < %.1f" % (v2, v1))
+    v, _ = control.light_speed_limit([sem(30, st=io.LIGHT_GREEN)], 0, 0, 0.0, LC)
+    ck("绿灯不限速", v == control.INF)
+    v, _ = control.light_speed_limit([sem(-30)], 0, 0, 0.0, LC)
+    ck("身后红灯忽略", v == control.INF)
+    v, _ = control.light_speed_limit([sem(200)], 0, 0, 0.0, LC)
+    ck("超出视距忽略", v == control.INF)
+    v, _ = control.light_speed_limit([sem(30, lat=20)], 0, 0, 0.0, LC)
+    ck("横向太远忽略", v == control.INF)
+    v, _ = control.light_speed_limit([sem(30, st=io.LIGHT_O2R)], 0, 0, 0.0, LC)
+    ck("黄转红按红灯", v < control.INF)
+    v, why = control.light_speed_limit([sem(30, typ=io.TYPE_GATE, st=io.GATE_CLOSED)], 0, 0, 0.0, LC)
+    ck("道闸关闭 -> 限速", v < control.INF and "道闸" in (why or ""), why or "")
+    v, _ = control.light_speed_limit([sem(30, typ=io.TYPE_GATE, st=io.GATE_OPEN)], 0, 0, 0.0, LC)
+    ck("道闸开启不限速", v == control.INF)
+    v, _ = control.light_speed_limit([sem(30, st=io.LIGHT_SLEEP)], 0, 0, 0.0, LC)
+    ck("黄闪 -> 减速不停车", 0 < v <= LC["sleep_speed_mps"], "%.1fkm/h" % (v * 3.6))
+
+    print("=" * 78)
+    print("C. 跟车")
+    print("=" * 78)
+    FC = CFG["follow"]
+    v, why, gap = control.follow_speed_limit([veh(30, speed=10.0)], 0, 0, 0.0, 15.0, FC)
+    ck("同向前车 -> 降速", v < 15.0 and why, "%.1fkm/h %s" % (v * 3.6, why))
+    v, _, _ = control.follow_speed_limit([veh(30, q=Q_SOUTH)], 0, 0, 0.0, 15.0, FC)
+    ck("对向车忽略", v == control.INF)
+    v, _, _ = control.follow_speed_limit([veh(30, lat=5.0)], 0, 0, 0.0, 15.0, FC)
+    ck("旁车道车忽略", v == control.INF)
+    v, why, gap = control.follow_speed_limit([veh(8, speed=0.0)], 0, 0, 0.0, 15.0, FC)
+    ck("间距过近 -> 紧急制动", v == 0.0 and "紧急" in (why or ""), why or "")
+    v, _, _ = control.follow_speed_limit([], 0, 0, 0.0, 15.0, FC)
+    ck("无车不限速", v == control.INF)
+    v, _, _ = control.follow_speed_limit([veh(200)], 0, 0, 0.0, 15.0, FC)
+    ck("超出视距忽略", v == control.INF)
+    va, _, ga = control.follow_speed_limit([veh(40, speed=10.0)], 0, 0, 0.0, 15.0, FC)
+    vb, _, gb = control.follow_speed_limit([veh(20, speed=10.0)], 0, 0, 0.0, 15.0, FC)
+    ck("越近限速越低", vb < va, "%.1f < %.1f" % (vb, va))
+
+    # 前方是"牵引车+挂车":挂车尾部比车头更靠近本车,必须按挂车算
+    rig = veh(30, speed=10.0, length=8.0, trailers=[trailer(19, length=12.0)])
+    v, why, gap = control.follow_speed_limit([rig], 0, 0, 0.0, 15.0, FC)
+    ck("挂车尾部计入间距", near(gap, 19 - FC["ego_front_m"] - 6.0, 1e-6),
+       "gap=%.1fm(只看车头会算成 23.0m)" % gap)
+    v2, _, gap2 = control.follow_speed_limit([veh(30, speed=10.0)], 0, 0, 0.0, 15.0, FC)
+    ck("有挂车时限速更低", v < v2, "%.1f < %.1f km/h" % (v * 3.6, v2 * 3.6))
+    v, why, gap = control.follow_speed_limit(
+        [veh(30, speed=10.0, trailers=[trailer(12, length=12.0)])], 0, 0, 0.0, 15.0, FC)
+    ck("挂车贴近 -> 紧急制动", v == 0.0 and "紧急" in (why or ""), why or "")
+    v, _, gap = control.follow_speed_limit(
+        [veh(30, trailers=[trailer(19, lat=6.0)])], 0, 0, 0.0, 15.0, FC)
+    ck("旁车道挂车忽略(车头仍算)",
+       near(gap, 30 - FC["ego_front_m"] - 4.0, 1e-6), "gap=%.1fm" % gap)
+    v, _, gap = control.follow_speed_limit(
+        [veh(30, speed=10.0, trailers=[trailer(19), trailer(6, length=12.0)])],
+        0, 0, 0.0, 15.0, FC)
+    ck("多挂取最靠后的一节", gap < 0.0 and v == 0.0, "gap=%.1fm" % gap)
+
+    # 共享内存里挂车是紧跟车头的 3 个槽,偏移/步长必须对
+    stride = io.VEH_ITEM.size + 3 * io.TRAILER_ITEM.size
+    buf = bytearray(io.TRAFFIC_SIZE)
+    io.VEH_ITEM.pack_into(buf, 0, 4.0, 0.0, -30.0, 1.0, 0, 0, 0,
+                          2.5, 3.0, 8.0, 10.0, 0.0, 1, 7, 0, 0)
+    io.TRAILER_ITEM.pack_into(buf, io.VEH_ITEM.size, 4.0, 0.0, -19.0,
+                              1.0, 0, 0, 0, 2.5, 4.0, 12.0)
+
+    class _Raw:
+        def read(self):
+            return bytes(buf)
+
+    got = io.read_traffic(_Raw())
+    ck("read_traffic 解出 1 辆车", len(got) == 1, "n=%d" % len(got))
+    ck("read_traffic 解出 1 节挂车", len(got[0]["trailers"]) == 1,
+       "n=%d" % len(got[0]["trailers"]))
+    ck("挂车坐标/长度正确",
+       near(got[0]["trailers"][0]["z"], -19.0) and near(got[0]["trailers"][0]["len"], 12.0),
+       repr(got[0]["trailers"][0]))
+    ck("空挂车槽跳过", got[0]["trailers"][0]["len"] == 12.0)
+
+    print("=" * 78)
+    print("D. 融合决策")
+    print("=" * 78)
+    pts = pts_straight()
+    cfg_line0 = copy.deepcopy(CFG)
+    cfg_line0["route"]["lane_offset_m"] = 0.0
+    r = control.plan(state(speed=10.0), pts, [], [], cfg_line0)
+    ck("直行 给油不刹车", r["throttle"] > 0 and r["brake"] == 0.0 and near(r["steer"], 0, 1e-9), r["tag"])
+    r = control.plan(state(paused=True), pts, [], [], CFG)
+    ck("暂停 三轴归零", (r["steer"], r["throttle"], r["brake"]) == (0.0, 0.0, 0.0), r["tag"])
+    r = control.plan(state(x=500.0), pts, [], [], CFG)
+    ck("偏离路线 刹停而非全松",
+       r["steer"] == 0.0 and r["throttle"] == 0.0 and r["brake"] >= CFG["speed"]["fail_brake"],
+       "brake=%.2f %s" % (r["brake"], r["tag"]))
+    r = control.plan(state(), [(0.0, 0.0, 0.0)], [], [], CFG)
+    ck("路线点不足 刹停而非全松",
+       r["throttle"] == 0.0 and r["brake"] > 0.0, "brake=%.2f" % r["brake"])
+    r = control.plan(state(), pts_straight(40, dist0=30.0), [], [], CFG)
+    ck("终点接近 降速+提示", r["v_target"] <= CFG["route"]["arrive_speed_mps"] and "接管" in r["tag"], r["tag"])
+    base = control.plan(state(speed=15.0), pts, [], [], CFG)
+    red = control.plan(state(speed=15.0), pts, [sem(25)], [], CFG)
+    ck("红灯拉低目标速度", red["v_target"] < base["v_target"], "%.1f < %.1f" % (red["v_target"], base["v_target"]))
+    ck("红灯成为约束项", "红灯" in (red["bind"] or ""), red["bind"] or "")
+    stopped = control.plan(state(speed=0.0), pts, [sem(3)], [], CFG)
+    ck("红灯停稳 保持制动", stopped["throttle"] == 0.0 and stopped["brake"] >= CFG["speed"]["hold_brake"],
+       "brake=%.2f" % stopped["brake"])
+    led = control.plan(state(speed=15.0), pts, [], [veh(20, speed=5.0)], CFG)
+    ck("跟车成为约束项", "跟车" in (led["bind"] or ""), led["bind"] or "")
+
+    print("=" * 78)
+    print("E. 地图加载与坐标转换")
+    print("=" * 78)
+    tmp = tempfile.mkdtemp()
+    uid = 4712345
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    b36, n = "", uid
+    while n:
+        b36 = digits[n % 36] + b36
+        n //= 36
+    forms = {
+        "dict_list": {str(uid): [10.0, 2.0, -30.0]},
+        "dict_obj": {str(uid): {"x": 10.0, "y": 2.0, "z": -30.0}},
+        "list_obj": [{"uid": uid, "x": 10.0, "y": 2.0, "z": -30.0}],
+        "base36": {b36: [10.0, 2.0, -30.0]},
+    }
+    for name, payload in forms.items():
+        p = os.path.join(tmp, name + ".json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        t = io.load_map(p)
+        ck("load_map " + name, t.get(uid) == (10.0, 2.0, -30.0), repr(t.get(uid)))
+
+    t = io.load_map(os.path.join(tmp, "dict_list.json"), coord_scale=0.5)
+    ck("coord_scale 生效", t[uid] == (5.0, 1.0, -15.0), repr(t[uid]))
+    t = io.load_map(os.path.join(tmp, "dict_list.json"))
+    rp = io.route_points([(uid, 100.0, 10.0), (999, 90.0, 9.0), (0, 0.0, 0.0)], t)
+    ck("route_points join 并跳过未知 uid", rp == [(10.0, -30.0, 100.0)], repr(rp))
+
+    # parser 输出 -> 必须换回游戏轴序:world = [n.x, n.z, n.y]
+    # parser 的 BigInt 走 toString(16),uid 是十六进制字符串
+    src = os.path.join(tmp, "europe-nodes.json")
+    with open(src, "w", encoding="utf-8") as f:
+        json.dump([{"uid": format(uid, "x"), "x": 10.0, "y": -30.0, "z": 2.0}], f)
+    out = os.path.join(tmp, "converted.json")
+    proc = subprocess.run([sys.executable, os.path.join(HERE, "make_map_nodes.py"),
+                           src, "--out=" + out], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
+                          env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    ok = proc.returncode == 0 and os.path.isfile(out)
+    ck("make_map_nodes 可运行", ok, (proc.stderr or "").strip()[:60])
+    if ok:
+        with open(out, encoding="utf-8") as f:
+            conv = json.load(f)
+        ck("parser 轴交换正确 [x,z,y]", conv[str(uid)] == [10.0, 2.0, -30.0], repr(conv[str(uid)]))
+
+    ck("路线结构 16 字节", io.ROUTE_ITEM.size == 16)
+    ck("路线内存 96000 字节", io.ROUTE_SIZE == 96000)
+    ck("红绿灯内存 1920 字节", io.SEM_SIZE == 1920)
+    ck("车流内存 6960 字节", io.TRAFFIC_SIZE == 6960)
+    ck("状态内存 6 字节", io.STATUS_SIZE == 6)
+
+    print("=" * 78)
+    print("F. 运行时安全行为(假 I/O,不需要游戏)")
+    print("=" * 78)
+    import time
+
+    import runtime
+
+    class FakeTT:
+        def __init__(self):
+            self.sent = []
+
+        def inputs(self):
+            return {"steering": "float", "aforward": "float", "abackward": "float"}
+
+        def state(self):
+            return state(speed=10.0)
+
+        def set_axis(self, name, value):
+            self.sent.append((name, value))
+            return True
+
+        def neutral(self):
+            for a in ("steering", "aforward", "abackward"):
+                self.set_axis(a, 0.0)
+
+    class FakeReaders:
+        def __init__(self, route):
+            self._route = route
+
+        def route(self):
+            return self._route
+
+        def sems(self):
+            return []
+
+        def traffic(self):
+            return []
+
+        def status(self):
+            return None
+
+        def probe(self):
+            return {"route": True, "sems": True, "traffic": True, "status": True}
+
+        def close(self):
+            pass
+
+    uid0 = 1000
+    table = {uid0 + i: (0.0, 0.0, -float(i)) for i in range(80)}
+    route = [(uid0 + i, 1000.0 - i, 100.0) for i in range(80)]
+
+    # F1 只读模式绝不发指令
+    tt = FakeTT()
+    r = runtime.Runner(copy.deepcopy(CFG), tt, FakeReaders(route), table, dry=True)
+    r.start()
+    time.sleep(0.35)
+    snap = r.snapshot()
+    r.stop()
+    ck("DRY 模式不发送任何指令", tt.sent == [], "sent=%d" % len(tt.sent))
+    ck("DRY 仍在计算决策", snap.get("alive") and snap.get("route_pts", 0) > 0,
+       "pts=%s" % snap.get("route_pts"))
+    ck("快照含俯视图数据", bool(snap.get("view")), "")
+
+    # F2 非只读启用后会发指令
+    tt2 = FakeTT()
+    r2 = runtime.Runner(copy.deepcopy(CFG), tt2, FakeReaders(route), table, dry=False)
+    r2.start()
+    time.sleep(0.25)
+    before = len(tt2.sent)
+    ck("未启用时不发指令", before == 0, "sent=%d" % before)
+    ck("待机时也探测 TruckTel(状态灯不误报断线)", r2.snapshot().get("link_ok") is True)
+    r2.set_enabled(True)
+    time.sleep(0.35)
+    ck("启用后开始发指令", len(tt2.sent) > 0, "sent=%d" % len(tt2.sent))
+    s2 = r2.snapshot()
+    ck("快照有约束项与目标速度", s2.get("bind") is not None and s2.get("v_target_kph", 0) > 0,
+       "%s %.1fkm/h" % (s2.get("bind"), s2.get("v_target_kph", 0)))
+
+    # F3 停用立即归零
+    tt2.sent.clear()
+    r2.set_enabled(False)
+    ck("停用后归零三轴",
+       tt2.sent == [("steering", 0.0), ("aforward", 0.0), ("abackward", 0.0)],
+       repr(tt2.sent[:3]))
+
+    # F4 急停归零
+    r2.set_enabled(True)
+    time.sleep(0.2)
+    tt2.sent.clear()
+    r2.emergency_stop()
+    ck("急停归零三轴",
+       tt2.sent[:3] == [("steering", 0.0), ("aforward", 0.0), ("abackward", 0.0)],
+       repr(tt2.sent[:3]))
+    ck("急停后状态为未启用", r2.snapshot()["enabled"] is False)
+
+    # F5 参数热重载生效
+    cfg2 = copy.deepcopy(CFG)
+    cfg2["speed"]["cap_mps"] = 5.0
+    r2.reload_config(cfg2)
+    r2.set_enabled(True)
+    time.sleep(0.35)
+    ck("热重载后目标速度受新上限约束", r2.snapshot()["v_target_kph"] <= 5.0 * 3.6 + 0.1,
+       "%.1fkm/h" % r2.snapshot()["v_target_kph"])
+    r2.stop()
+    ck("stop 后归零", tt2.sent[-3:] == [("steering", 0.0), ("aforward", 0.0), ("abackward", 0.0)],
+       repr(tt2.sent[-3:]))
+
+    # F6 转向走 ETS2LAPluginInput(比例通道):每拍都写插件,TruckTel 不再发 steering
+    ck("ETS2LAPluginInput 结构 26 字节", io.INPUT_SIZE == 26 and io.INPUT_FMT.size == 26)
+    _b = io.INPUT_FMT.pack(0.3, True, 123.5, 0.0, False, 0.0)
+    _s, _ov, _ts, _a, _pa, _ats = io.INPUT_FMT.unpack(_b)
+    ck("ETS2LAPluginInput 往返",
+       abs(_s - 0.3) < 1e-6 and _ov is True and _ts == 123.5 and _a == 0.0 and _pa is False)
+
+    class FakePin:
+        def __init__(self):
+            self.writes, self.released, self.closed = [], 0, False
+
+        def set_steering(self, v, t=None):
+            self.writes.append(v)
+            return True
+
+        def release(self):
+            self.released += 1
+            return True
+
+        def close(self):
+            self.closed = True
+
+    pin = FakePin()
+    tt_p = FakeTT()
+    r_p = runtime.Runner(copy.deepcopy(CFG), tt_p, FakeReaders(route), table,
+                         dry=False, pin=pin)
+    r_p.start()
+    r_p.set_enabled(True)
+    time.sleep(0.35)
+    ck("插件通道: 每拍刷新转向(>1次)", len(pin.writes) >= 2, "writes=%d" % len(pin.writes))
+    ck("插件通道: 转向值有界", all(-1.0 <= v <= 1.0 for v in pin.writes))
+    ck("插件通道: TruckTel 不再发 steering",
+       all(a != "steering" for a, _v in tt_p.sent), repr(tt_p.sent[:3]))
+    r_p.set_enabled(False)
+    ck("插件通道: 停用即释放覆盖", pin.released >= 1)
+    r_p.stop()
+    ck("插件通道: stop 关闭映射", pin.closed is True)
+
+    # F7 异常停车(failsafe)时必须释放插件转向覆盖,否则手动打方向没反应
+    class PausedTT(FakeTT):
+        def state(self):
+            return state(speed=0.0, paused=True)
+
+    pin2 = FakePin()
+    tt_f = PausedTT()
+    r_f = runtime.Runner(copy.deepcopy(CFG), tt_f, FakeReaders(route), table,
+                         dry=False, pin=pin2)
+    r_f.start()
+    r_f.set_enabled(True)
+    time.sleep(0.3)
+    ck("failsafe 时释放插件转向覆盖(可手动打方向)",
+       pin2.released >= 1 and len(pin2.writes) == 0,
+       "released=%d writes=%d" % (pin2.released, len(pin2.writes)))
+    r_f.stop()
+
+    print("=" * 78)
+    print("G. P0 安全加固")
+    print("=" * 78)
+    # G1 异常刹停:低速用保持制动,高速用 fail_brake,暂停才全零
+    f = control.failsafe(state(speed=20.0), CFG, "x")
+    ck("高速异常用 fail_brake", near(f["brake"], CFG["speed"]["fail_brake"]), "%.2f" % f["brake"])
+    f = control.failsafe(state(speed=0.0), CFG, "x")
+    ck("停稳异常用 hold_brake", near(f["brake"], CFG["speed"]["hold_brake"]), "%.2f" % f["brake"])
+    f = control.failsafe(state(speed=20.0, paused=True), CFG, "x")
+    ck("暂停时仍三轴全零", (f["steer"], f["throttle"], f["brake"]) == (0.0, 0.0, 0.0))
+    f = control.failsafe({}, CFG, "x")
+    ck("拿不到速度也不崩", f["brake"] >= 0.0)
+
+    # G2 参数校验
+    ck("拒绝 NaN", io.check_param("steering.wheelbase_m", float("nan")) is not None)
+    ck("拒绝 Inf", io.check_param("speed.cap_mps", float("inf")) is not None)
+    ck("拒绝 0 轴距", io.check_param("steering.wheelbase_m", 0) is not None)
+    ck("拒绝 0 最大转角", io.check_param("steering.max_steer_rad", 0) is not None)
+    ck("拒绝负时距", io.check_param("follow.time_headway_s", -1) is not None)
+    ck("拒绝非 ±1 转向符号", io.check_param("steering.sign", 0.5) is not None)
+    ck("接受合法值", io.check_param("steering.wheelbase_m", 4.0) is None)
+    ck("拒绝非数字", io.check_param("speed.cap_mps", "abc") is not None)
+    ck("默认 config 全部合法", io.config_problems(CFG) == [], repr(io.config_problems(CFG)))
+    badcfg = copy.deepcopy(CFG)
+    badcfg["steering"]["max_steer_rad"] = 0.0
+    ck("坏 config 被体检揪出", len(io.config_problems(badcfg)) >= 1)
+    ck("坏 config 拒绝启动", runtime.build(badcfg, dry=True)[0] is None)
+
+    # G3 控制线程异常兜底:注入一个会抛异常的 plan
+    class BoomTT(FakeTT):
+        pass
+
+    tt3 = BoomTT()
+    r3 = runtime.Runner(copy.deepcopy(CFG), tt3, FakeReaders(route), table, dry=False)
+    orig_plan = control.plan
+
+    def boom(*_a, **_k):
+        raise ZeroDivisionError("注入的故障")
+
+    control.plan = boom
+    try:
+        r3.start()
+        r3.set_enabled(True)
+        time.sleep(0.35)
+        s3 = r3.snapshot()
+    finally:
+        control.plan = orig_plan
+    ck("异常后 alive=False", s3["alive"] is False)
+    ck("异常后自动关闭控制", s3["enabled"] is False)
+    ck("异常后归零三轴",
+       tt3.sent[-3:] == [("steering", 0.0), ("aforward", 0.0), ("abackward", 0.0)],
+       repr(tt3.sent[-3:]))
+    ck("异常写进日志", any("异常" in m for _t, m in r3.logs))
+    r3.stop()
+
+    # G4 玩家接管自动断开
+    class HumanTT(FakeTT):
+        def state(self):
+            s = state(speed=10.0)
+            s["truck.input.steering"] = 0.6      # 人在打方向
+            return s
+
+    cfg4 = copy.deepcopy(CFG)
+    cfg4["takeover"]["enabled"] = True
+    tt4 = HumanTT()
+    r4 = runtime.Runner(cfg4, tt4, FakeReaders(route), table, dry=False)
+    r4.start()
+    r4.set_enabled(True)
+    time.sleep(0.35)
+    ck("检测到玩家操作即断开", r4.snapshot()["enabled"] is False, r4.snapshot()["tag"])
+    ck("接管事件写进日志", any("玩家操作" in m for _t, m in r4.logs))
+    r4.stop()
+    cfg4["takeover"]["enabled"] = False
+    tt5 = HumanTT()
+    r5 = runtime.Runner(cfg4, tt5, FakeReaders(route), table, dry=False)
+    r5.start()
+    r5.set_enabled(True)
+    time.sleep(0.3)
+    ck("接管检测默认关闭时不误触发", r5.snapshot()["enabled"] is True)
+    r5.stop()
+
+    print("=" * 78)
+    print("H. MPPI 控制器(闭环仿真)")
+    print("=" * 78)
+    import mppi as mppi_mod
+    import sim as simmod
+
+    mcfg = copy.deepcopy(CFG)
+    mcfg["controller"]["mode"] = "mppi"
+    mcfg["loop"]["tick_hz"] = 20
+    mcfg["route"]["lane_offset_m"] = 0.0       # 仿真路径本身就是参考线,不加车道偏移
+
+    mp = mppi_mod.MPPI(mcfg, seed=7)
+    st0, th0, br0 = mp.step(0.0, 0.0, 0.0, 12.0, pts_straight(), 0, 14.0, None, None)
+    ck("MPPI 输出有界", -1 <= st0 <= 1 and 0 <= th0 <= 1 and 0 <= br0 <= 1,
+       "steer=%.3f thr=%.2f brk=%.2f" % (st0, th0, br0))
+
+    # 右弯前几拍必须往右打(sign=-1 → 负)
+    msign = mppi_mod.MPPI(mcfg, seed=7)
+    cp = simmod.curve_path(60.0)
+    for _ in range(3):
+        sgn, _t, _b = msign.step(0.0, 0.0, 0.0, 12.0, cp, 0, 12.0, None, None)
+    ck("右弯初始转向为负", sgn < 0.0, "steer=%.3f" % sgn)
+
+    # 停车线:前方 12m 处必须停,不能给油
+    mstop = mppi_mod.MPPI(mcfg, seed=7)
+    for _ in range(10):
+        s4, t4, b4 = mstop.step(0.0, 0.0, 0.0, 10.0, pts_straight(), 0, 0.0, 12.0, None)
+    ck("前方停车线 -> 刹车不给油", t4 == 0.0 and b4 > 0.0, "thr=%.2f brk=%.2f" % (t4, b4))
+
+    ma = mppi_mod.MPPI(mcfg, seed=11)
+    mb = mppi_mod.MPPI(mcfg, seed=11)
+    ra = ma.step(0.0, 0.0, 0.0, 12.0, cp, 0, 12.0, None, None)
+    rb = mb.step(0.0, 0.0, 0.0, 12.0, cp, 0, 12.0, None, None)
+    ck("同种子结果可复现", ra == rb, repr(ra))
+
+    dcfg = copy.deepcopy(mcfg)
+    dcfg["mppi"]["model"] = "dynamic"
+    md = mppi_mod.MPPI(dcfg, seed=3)
+    sd, td, bd = md.step(0.0, 0.0, 0.0, 15.0, cp, 0, 15.0, None, None)
+    ck("动力学模型可运行且输出有界",
+       all(v == v for v in (sd, td, bd)) and -1 <= sd <= 1 and 0 <= td <= 1 and 0 <= bd <= 1,
+       "steer=%.3f thr=%.2f brk=%.2f" % (sd, td, bd))
+
+    # 闭环:这才是有意义的评价(开环把车钉在原点会越打越多,是测法错误)
+    cases = [("直行", simmod.straight_path(), 0.8, 0.8),
+             ("R80 弯", simmod.curve_path(80.0), 0.0, 1.0),
+             ("R40 弯", simmod.curve_path(40.0), 0.0, 1.2)]
+    for name, path, lat0, lim in cases:
+        rm = simmod.run(mcfg, path, "mppi", seconds=8.0, lat0=lat0)
+        rp = simmod.run(mcfg, path, "pure_pursuit", seconds=8.0, lat0=lat0)
+        ck("闭环 %s MPPI 横向 RMS < %.1fm" % (name, lim), rm and rm["rms"] < lim,
+           "%.3fm(纯跟踪 %.3fm)" % (rm["rms"], rp["rms"]) if rm else "None")
+        ck("闭环 %s MPPI 不发散" % name, rm and rm["peak"] < 3.0,
+           "峰值 %.3fm" % rm["peak"] if rm else "None")
+        ck("闭环 %s 转向不抖" % name, rm and rm["max_jump"] < 0.4,
+           "maxΔ=%.3f" % rm["max_jump"] if rm else "None")
+
+    r = control.plan(state(speed=12.0), pts_straight(), [], [], mcfg,
+                     mppi=mppi_mod.MPPI(mcfg, seed=5))
+    ck("plan 接入 MPPI 后输出有界",
+       -1 <= r["steer"] <= 1 and 0 <= r["throttle"] <= 1 and 0 <= r["brake"] <= 1,
+       "steer=%.3f" % r["steer"])
+    ck("MPPI 仍受红绿灯约束",
+       "红灯" in (control.plan(state(speed=15.0), pts_straight(), [sem(25)], [], mcfg,
+                            mppi=mppi_mod.MPPI(mcfg, seed=5))["bind"] or ""))
+
+    mperf = mppi_mod.MPPI(CFG, seed=1)
+    mperf.step(0.0, 0.0, 0.0, 15.0, pts_straight(), 0, 15.0, None, None)
+    t0 = time.perf_counter()
+    for _ in range(5):
+        mperf.step(0.0, 0.0, 0.0, 15.0, pts_straight(), 0, 15.0, None, None)
+    ms = (time.perf_counter() - t0) / 5 * 1000
+    ck("默认规模单拍耗时 < 40ms(20Hz 可用)", ms < 40.0, "%.1fms" % ms)
+
+    ck("停止线取最近障碍", near(control.stop_line_lon([sem(40), sem(20)], 0, 0, 0.0, CFG["traffic_light"]),
+                          20 - CFG["traffic_light"]["stop_margin_m"]))
+    ck("绿灯不产生停止线",
+       control.stop_line_lon([sem(30, st=io.LIGHT_GREEN)], 0, 0, 0.0, CFG["traffic_light"]) is None)
+
+    # 回归:曾经出现过"直路上打满方向"——代价变大后数值 softmax 退化成均匀权重,
+    # nominal 随机游走到饱和再也出不来。改用排名权重后必须不会再犯。
+    mlong = mppi_mod.MPPI(mcfg, seed=7)
+    mx = mz = mh = 0.0
+    mv, mda = 21.9, 0.0
+    worst_steer = 0.0
+    sp = simmod.straight_path()
+    pi2 = 0
+    for k in range(600):                      # 30s @20Hz,贴着限速跑直路
+        if k % 1 == 0:
+            sub = sp[pi2:]
+            ii, _off = control.nearest_index(sub, mx, mz, 60)
+            pi2 += ii
+            stt = {"truck.world.placement": [mx, 0.0, mz, mh], "truck.speed": mv,
+                   "truck.navigation.speed.limit": 25.0, "frame.paused": False}
+            rr = control.plan(stt, sub, [], [], mcfg, mppi=mlong)
+            worst_steer = max(worst_steer, abs(rr["steer"]))
+            dcmd = rr["steer"] / (mcfg["steering"]["sign"] * mcfg["steering"]["scale"]) \
+                * mcfg["steering"]["max_steer_rad"]
+            mda += (dcmd - mda) * min(1.0, 0.05 / 0.15)
+            mv = max(0.0, mv + (rr["throttle"] * 3.0 - rr["brake"] * 6.0) * 0.05)
+            mh -= mv * math.tan(mda) / mcfg["steering"]["wheelbase_m"] * 0.05 / (2 * math.pi)
+            mh %= 1.0
+            th = mh * 2 * math.pi
+            mx += -mv * math.sin(th) * 0.05
+            mz += -mv * math.cos(th) * 0.05
+    ck("长跑直路不打满方向(饱和回归)", worst_steer < 0.6, "max|steer|=%.3f" % worst_steer)
+
+    print("=" * 78)
+    print("I. 录制与回放")
+    print("=" * 78)
+    import recorder
+    import replay
+
+    rdir = tempfile.mkdtemp()
+    rpath = os.path.join(rdir, "t.jsonl")
+    rec = recorder.Recorder(rpath, CFG, max_mb=64)
+    frames_in = []
+    for k in range(6):
+        stt = state(speed=10.0 + k, z=-float(k))
+        pp = pts_straight()
+        sm = [sem(30)]
+        vh = [veh(40, speed=8.0, trailers=[trailer(29)])]
+        out = control.plan(stt, pp, sm, vh, CFG)
+        rec.frame(stt, pp, sm, vh, out)
+        frames_in.append((stt, pp, sm, vh, out))
+    rec.close()
+    meta, got = recorder.load(rpath)
+    ck("记录行数 = 帧数+1(meta)", rec.n == 7, "n=%d" % rec.n)
+    ck("回放读回帧数正确", len(got) == 6, "n=%d" % len(got))
+    ck("meta 里带 config", bool(meta and meta.get("cfg", {}).get("speed")))
+    ck("路线去重生效(第2帧起 route=null)",
+       sum(1 for line in open(rpath, encoding="utf-8")
+           if '"route":null' in line) == 5)
+    ck("补齐后路线点数一致", all(len(g["pts"]) == len(frames_in[i][1])
+                          for i, g in enumerate(got)))
+    ck("挂车往返不丢", len(got[0]["vehs"][0]["trailers"]) == 1)
+    ck("红绿灯往返一致", got[0]["sems"][0]["state"] == io.LIGHT_RED)
+
+    # 同配置回放:纯跟踪是确定性的,决策必须逐帧一致
+    cfg_same = copy.deepcopy(CFG)
+    diffs = []
+    for i, g in enumerate(got):
+        r = control.plan(g["state"], g["pts"], g["sems"], g["vehs"], cfg_same)
+        diffs.append(abs(r["steer"] - frames_in[i][4]["steer"]))
+    ck("同配置回放决策一致", max(diffs) < 1e-6, "maxΔ=%.2e" % max(diffs))
+
+    # --set 校验与非法拒绝
+    cset = replay.apply_sets(copy.deepcopy(CFG), ["speed.cap_mps=18"])
+    ck("--set 生效", cset["speed"]["cap_mps"] == 18.0)
+    try:
+        replay.apply_sets(copy.deepcopy(CFG), ["steering.wheelbase_m=0"])
+        rejected = False
+    except SystemExit:
+        rejected = True
+    ck("--set 拒绝非法值", rejected)
+
+    # 运行时挂载记录器:开启后 stop 应落盘
+    cfg_rec = copy.deepcopy(CFG)
+    cfg_rec["record"] = {"enabled": True, "dir": rdir, "max_mb": 64}
+    tt6 = FakeTT()
+    r6 = runtime.Runner(cfg_rec, tt6, FakeReaders(route), table, dry=True)
+    r6.start()
+    time.sleep(0.35)
+    ck("运行时报告正在记录", r6.snapshot().get("recording") is True)
+    rp = r6.rec_path
+    r6.stop()
+    ck("stop 后记录已关闭", r6.snapshot().get("recording") is False)
+    ck("记录文件已落盘且有内容", os.path.isfile(rp) and os.path.getsize(rp) > 200,
+       "%d 字节" % (os.path.getsize(rp) if os.path.isfile(rp) else -1))
+    _m2, f2 = recorder.load(rp)
+    ck("真实运行时记录可回放", len(f2) >= 2, "%d 帧" % len(f2))
+
+    print("=" * 78)
+    print("通过 %d,失败 %d" % (PASS, FAIL))
+    print("ALL PASS" if FAIL == 0 else "SOME FAILED —— 不要上车,先修")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,135 @@
+{
+  "_comment": "所有可调参数都在这里,改完直接重启 autopilot.py 生效,不用改代码。速度单位 m/s,距离 m,角度 rad。",
+  "trucktel": {
+    "base": "http://127.0.0.1:8080",
+    "timeout_s": 0.5
+  },
+  "input": {
+    "_comment": "steering_backend: trucktel = 走 TruckTel 语义 steering 轴;ets2la_plugin = 写 Local\\ETS2LAPluginInput(比例转向)。实测 ETS2 1.62.4.2 上 TruckTel 语义 steering 是数字量(超过 0.01 就满舵),所以默认改为 ets2la_plugin;油门/刹车仍走 TruckTel。",
+    "steering_backend": "ets2la_plugin"
+  },
+  "loop": {
+    "tick_hz": 10,
+    "send_deadband": 0.01,
+    "max_read_fails": 5
+  },
+  "map": {
+    "file": "map_nodes.json",
+    "lanes_file": "map_lanes.json",
+    "turns_file": "map_turns.json",
+    "curves_file": "map_roads.json",
+    "coord_scale": 1.0
+  },
+  "route": {
+    "_comment": "lane_offset_m 只给路口/未知路段兜底;各条道路的右车道偏移按 map_lanes.json(由 make_map_lanes.py 生成)。",
+    "lookahead_min_m": 6.0,
+    "lookahead_k_s": 0.7,
+    "search_near": 60,
+    "off_route_m": 25.0,
+    "heading_tol_deg": 60.0,
+    "stale_route_m": 80.0,
+    "lane_offset_m": 2.0,
+    "approach_max_m": 250.0,
+    "approach_lateral_m": 6.0,
+    "approach_heading_dot": 0.7,
+    "arrive_m": 60.0,
+    "arrive_speed_mps": 8.0,
+    "arrive_decel_mps2": 1.5
+  },
+  "steering": {
+    "wheelbase_m": 4.0,
+    "max_steer_rad": 0.6,
+    "sign": -1.0,
+    "scale": 1.0
+  },
+  "controller": {
+    "_comment": "mode: pure_pursuit(默认,已验证的几何循迹) 或 mppi(采样式最优控制,见 mppi.py)",
+    "mode": "pure_pursuit"
+  },
+  "mppi": {
+    "_comment": "model: kinematic 只需轴距(可测量);dynamic 需要下面 6 个参数实车标定,未标定别用。",
+    "model": "kinematic",
+    "samples": 192,
+    "horizon": 16,
+    "dt_s": 0.15,
+    "lambda": 1.0,
+    "noise_steer": 0.6,
+    "noise_accel": 0.5,
+    "noise_rho": 0.9,
+    "out_smooth": 0.5,
+    "steer_rate": 1.6,
+    "accel_max_mps2": 1.6,
+    "brake_max_mps2": 4.0,
+    "w_lat": 6.0,
+    "w_head": 12.0,
+    "w_speed": 1.2,
+    "w_progress": 0.6,
+    "w_steer": 0.5,
+    "w_steer_rate": 8.0,
+    "w_accel": 0.4,
+    "w_offroute": 400.0,
+    "w_stop": 300.0,
+    "w_gap": 200.0,
+    "mass_kg": 8000.0,
+    "iz_kgm2": 30000.0,
+    "lf_m": 1.6,
+    "lr_m": 2.4,
+    "cf_n_per_rad": 90000.0,
+    "cr_n_per_rad": 120000.0
+  },
+  "record": {
+    "_comment": "行车记录。enabled=true 或命令行 --record 时,每拍写 records/<时间>.jsonl,供 replay.py 离线回放调参。路线去重,超 max_mb 自动滚动。",
+    "enabled": false,
+    "dir": "records",
+    "max_mb": 64
+  },
+  "takeover": {
+    "_comment": "玩家接管自动断开。默认关闭:TruckTel 覆盖输入后 truck.input.* 是否仍反映人的操作,必须上车用 calibrate.py --watch 确认后再打开。",
+    "enabled": false,
+    "input_steer_threshold": 0.12,
+    "input_pedal_threshold": 0.15
+  },
+  "speed": {
+    "cap_mps": 22.0,
+    "a_lat_max_mps2": 2.5,
+    "curve_window_m": 45.0,
+    "curve_lookahead_m": 120.0,
+    "curve_brake_mps2": 2.0,
+    "limit_offset_mps": 0.0,
+    "kp": 0.1,
+    "brake_gain": 2.0,
+    "max_throttle": 0.5,
+    "max_brake": 1.0,
+    "hold_brake": 0.25,
+    "fail_brake": 0.6
+  },
+  "traffic_light": {
+    "enabled": true,
+    "horizon_m": 60.0,
+    "lateral_m": 6.0,
+    "stop_margin_m": 6.0,
+    "comfort_decel_mps2": 2.0,
+    "orange_to_red_is_red": true,
+    "orange_to_green_is_red": true,
+    "stop_on_sleep": false,
+    "sleep_speed_mps": 8.0,
+    "facing_filter": false,
+    "facing_dot": -0.3
+  },
+  "follow": {
+    "enabled": true,
+    "horizon_m": 90.0,
+    "lane_half_width_m": 2.2,
+    "time_headway_s": 1.6,
+    "min_gap_m": 8.0,
+    "kp_gap": 0.35,
+    "emergency_gap_m": 4.0,
+    "same_dir_dot": 0.5,
+    "ego_front_m": 3.0
+  },
+  "hotkeys": {
+    "toggle_vk": 119,
+    "quit_vk": 120,
+    "_comment": "119=VK_F8 开关,120=VK_F9 退出。改键查 Windows 虚拟键码表。"
+  }
+}
