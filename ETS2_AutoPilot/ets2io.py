@@ -686,9 +686,10 @@ def route_points(route, table, lanes=None, fallback_offset=0.0, adj=None, ego=No
                 gap = math.hypot(seg[0][0] - out[-1][0], seg[0][1] - out[-1][1])
                 if gap < 0.05:
                     start_j = 1
-                elif gap < 6.0:
-                    # 段与段衔接处可能有几米的小折返(道路偏移终点 vs 路口导向线起点),
-                    # 直接接上会形成反向短刺,干扰投影和朝向判断;把上一段终点吸附到新段起点。
+                elif gap < 30.0:
+                    # 段与段衔接处可能有几米~十几米的错位(道路偏移终点 vs 路口导向线起点,
+                    # 多车道单行路右车道偏移可达 11~24m),直接连会形成反向折返段,车会
+                    # 顺着折返开出路外。把上一段终点吸附到新段起点,消除折返。
                     out[-1] = (seg[0][0], seg[0][1], out[-1][2])
                     start_j = 1
             for j in range(start_j, len(seg)):

@@ -192,6 +192,16 @@ def main():
     ck("路口导向线:dist 按弧长插值",
        near(rp_t[1][2], 100.0 - 100.0 * 10.0 / 42.0, 1e-3) and rp_t[-1][2] == 0.0,
        "mid=%.2f end=%.2f" % (rp_t[1][2], rp_t[-1][2]))
+    # 多车道单行路(右偏 11m)衔接路口导向线时的十几米错位要吸附掉,不能留反向折返段
+    tab_s = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -100.0), 3: (0.0, 0.0, -200.0)}
+    turns_s = {(2, 3): [(11.0, -100.0), (22.0, -130.0), (25.0, -180.0), (15.0, -200.0)]}
+    rp_s = io.route_points([(1, 200.0, 0.0), (2, 100.0, 0.0), (3, 0.0, 0.0)], tab_s,
+                           lanes={}, fallback_offset=0.0, turns=turns_s)
+    ck("段间 >6m 错位吸附:不留反向折返点",
+       len(rp_s) == 5 and near(rp_s[0][1], 0.0) and near(rp_s[1][0], 11.0)
+       and near(rp_s[1][1], -100.0)
+       and all(not (near(p[0], 0.0) and near(p[1], -100.0)) for p in rp_s),
+       str([(round(p[0], 1), round(p[1], 1)) for p in rp_s]))
 
     # 弯曲道路样条(curves):按行驶方向反向取用并施加本方向右车道偏移
     curves_t = {(4, 3): [(0.0, -20.0), (4.0, -10.0), (0.0, 0.0)]}   # 存的是 4->3
@@ -244,9 +254,8 @@ def main():
        r_opp["bind"] == "安全停车" and r_opp["throttle"] == 0.0 and "朝向" in r_opp["tag"],
        r_opp["tag"])
     r_perp = control.plan(state(h=0.75, speed=0.0), pts_straight(), [], [], cfg0)
-    ck("车头与路线垂直:刹停不原地打满",
-       r_perp["bind"] == "安全停车" and r_perp["steer"] == 0.0 and "朝向" in r_perp["tag"],
-       r_perp["tag"])
+    ck("车头与路线垂直(90°):可由纯跟踪纠正,不误判反了",
+       r_perp["bind"] != "安全停车" or "朝向" not in r_perp["tag"], r_perp["tag"])
     r_okh = control.plan(state(h=0.02, speed=5.0), pts_straight(), [], [], cfg0)
     ck("小角度朝向偏差(<60°)仍可正常循迹", r_okh["bind"] != "安全停车", r_okh["tag"])
     # 节点衔接处有几米的小反向连接段时,朝向校验应看前方 6m 切线,不能误报方向反了
@@ -255,6 +264,11 @@ def main():
     r_stub = control.plan(state(speed=5.0), stub, [], [], cfg0)
     ck("短连接段不误判朝向", r_stub["bind"] != "安全停车" and "朝向" not in r_stub["tag"],
        r_stub["tag"])
+    # 前方 6m 切线跨过折点:应先累加各段位移(5m 直行 + 1m 右转),不能只取最后一段的 1m 方向
+    turn6 = [(0.0, 0.0, 100.0), (0.0, -5.0, 95.0), (10.0, -5.0, 85.0), (20.0, -5.0, 75.0)]
+    r_t6 = control.plan(state(speed=5.0), turn6, [], [], cfg0)
+    ck("6m 切线跨折点不误判朝向", r_t6["bind"] != "安全停车" and "朝向" not in r_t6["tag"],
+       r_t6["tag"])
     # 路线缓存过期:游戏导航剩余距离与缓存路线剩余距离对不上 -> 刹停并提示重启刷新
     st_stale = state(speed=5.0)
     st_stale["truck.navigation.distance"] = 1000.0

@@ -406,7 +406,9 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
             continue
         if acc_t + sseg >= 6.0:
             f = (6.0 - acc_t) / sseg
-            tx, tz = (bx_t - ax_t) * f, (bz_t - az_t) * f
+            # 目标点在当前段上的位置,切线必须是从投影点到它的**总位移**
+            tx = ax_t + (bx_t - ax_t) * f - projx
+            tz = az_t + (bz_t - az_t) * f - projz
             break
         acc_t += sseg
         ax_t, az_t = bx_t, bz_t
@@ -419,7 +421,7 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
             fn = math.hypot(fx, fz) or 1.0
             c = max(-1.0, min(1.0, (fx * tx + fz * tz) / (fn * tlen)))
             ang = math.degrees(math.acos(c))
-            if ang > R.get("heading_tol_deg", 60.0):
+            if ang > R.get("heading_tol_deg", 120.0):
                 return failsafe(state, cfg,
                                 "车头朝向与路线夹角 %.0f°(方向反了?),安全停车,请接管调头" % ang,
                                 off_m=off)

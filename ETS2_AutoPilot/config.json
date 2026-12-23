@@ -26,7 +26,7 @@
     "lookahead_k_s": 0.7,
     "search_near": 60,
     "off_route_m": 25.0,
-    "heading_tol_deg": 60.0,
+    "heading_tol_deg": 120.0,
     "stale_route_m": 80.0,
     "lane_offset_m": 2.0,
     "approach_max_m": 250.0,

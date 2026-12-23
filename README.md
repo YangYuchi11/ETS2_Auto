@@ -1,4 +1,4 @@
-# ETS2_Pro — 欧卡2 自动驾驶脚本工作区
+﻿# ETS2_Pro — 欧卡2 自动驾驶脚本工作区
 
 主程序在 [`ETS2_AutoPilot/`](ETS2_AutoPilot/) 目录,完整说明见 [ETS2_AutoPilot/README.md](ETS2_AutoPilot/README.md)。
 
@@ -19,7 +19,7 @@
 ## 快速开始(游戏机上)
 
 1. 装好 TruckTel 与 ETS2LA 1.62 SDK 插件(细节见 `ETS2_AutoPilot/README.md` 第 1–2 步)。
-2. `python selftest.py` → 180 项全部通过;`python check_env.py` 检查环境和插件。
+2. `python selftest.py` → 182 项全部通过;`python check_env.py` 检查环境和插件。
 3. 建立导航路线后,双击 `6_web.bat`(只开一个实例),浏览器打开 `http://127.0.0.1:8765/`,点「启用控制」或按 **F8**。
 4. 游戏窗口必须保持在前台(TruckTel 的油门/刹车输入只在游戏前台时生效);手放方向盘,异常按 **F8 / 急停**。
 
