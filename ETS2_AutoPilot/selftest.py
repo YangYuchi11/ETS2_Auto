@@ -891,6 +891,220 @@ def main():
     ck("真实运行时记录可回放", len(f2) >= 2, "%d 帧" % len(f2))
 
     print("=" * 78)
+    print("J. 本车挂车(自动识别 / 限速缩放 / 折角告警)")
+    print("=" * 78)
+    # TruckTel 扁平键:trailer.<idx>.connected / world.placement
+    st_t = state(speed=12.0)
+    st_t["trailer.0.connected"] = True
+    st_t["trailer.0.world.placement"] = [0.0, 0.0, 8.0, 0.0, 0.0, 0.0]
+    st_t["trailer.1.connected"] = False
+    own = io.own_trailers(st_t)
+    ck("识别已连接挂车", len(own) == 1 and own[0]["index"] == "0", repr(own))
+    ck("未挂接 trailer.1 被忽略", all(t["index"] != "1" for t in own))
+    ck("无挂车字段 -> 空列表", io.own_trailers(state()) == [])
+    ck("折角计算:同向 0°", abs(io.hitch_angle_deg(0.0, own)) < 1e-6)
+    ck("折角计算:挂车偏 20°", abs(io.hitch_angle_deg(0.0, [{"heading": 20 / 360.0}])) - 20.0 < 1e-6)
+    ck("折角无挂车 -> None", io.hitch_angle_deg(0.0, []) is None)
+
+    # 带挂车:同一路线/状态下硬上限和弯道限速更保守、跟车间距更大、tag 标明带挂车
+    cfg_tr = copy.deepcopy(CFG)
+    cfg_tr["route"]["lane_offset_m"] = 0.0
+    st_notr = state(speed=12.0, limit=30.0)
+    r_nt = control.plan(st_notr, pts_straight(), [], [], cfg_tr)
+    r_tr = control.plan(st_t, pts_straight(), [], [], cfg_tr)
+    ck("带挂车被识别并标记", r_tr["trailer"] is True and "带挂车" in r_tr["tag"]
+       and r_nt["trailer"] is False)
+    # 用弯道看限速:同一条 45° 弯,带挂车目标速度更低
+    turn_t = [(0.0, 0.0, 100.0), (0.0, -20.0, 80.0), (14.0, -34.0, 40.0), (30.0, -40.0, 0.0)]
+    st_t2 = dict(st_t, **{"truck.speed": 13.9, "truck.world.placement": [0.0, 0.0, 0.0, 0.0]})
+    r_t_nt = control.plan(state(speed=13.9, limit=25.0), turn_t, [], [], cfg_tr)
+    r_t_tr = control.plan(st_t2, turn_t, [], [], cfg_tr)
+    ck("带挂车过弯限速更低", r_t_tr["v_target"] < r_t_nt["v_target"] - 0.2,
+       "无挂车%.1f 带挂车%.1f" % (r_t_nt["v_target"], r_t_tr["v_target"]))
+
+    # 跟车:带挂车时期望间距更大 -> 同样前车/距离下允许速度不高于无挂车
+    lead_car = [veh(30.0, speed=8.0)]
+    r_f_nt = control.plan(state(speed=12.0, limit=30.0), pts_straight(), [], lead_car, cfg_tr)
+    r_f_tr = control.plan(st_t, pts_straight(), [], lead_car, cfg_tr)
+    ck("带挂车跟车更保守", r_f_tr["v_target"] <= r_f_nt["v_target"] + 1e-6,
+       "无挂车%.2f 带挂车%.2f" % (r_f_nt["v_target"], r_f_tr["v_target"]))
+
+    # 折角过大:限速按 0.6 倍并告警
+    st_big = state(speed=12.0, limit=30.0)
+    st_big["trailer.0.connected"] = True
+    st_big["trailer.0.world.placement"] = [0.0, 0.0, 8.0, 80 / 360.0, 0.0, 0.0]
+    r_big = control.plan(st_big, pts_straight(), [], [], cfg_tr)
+    ck("折角过大:告警且限速收紧", "折角" in r_big["tag"] and r_big["v_target"] < r_tr["v_target"],
+       "%.1f vs %.1f %s" % (r_big["v_target"], r_tr["v_target"], r_big["tag"]))
+    cfg_off = copy.deepcopy(cfg_tr)
+    cfg_off["trailer"]["enabled"] = False
+    r_off = control.plan(st_t, pts_straight(), [], [], cfg_off)
+    ck("trailer.enabled=false 关闭挂车处理", r_off["trailer"] is False)
+
+    # 运动学挂车路径检查:直线不越界;右弯内切 -> 尽量左让线;R 大不触发;S 弯反弯不叠加
+    def _arc(Rq, n=180):
+        return [(Rq * (1 - math.cos(s / Rq)), -Rq * math.sin(s / Rq), 200.0 - s)
+                for s in [float(i) for i in range(n)]]
+    tp_j = cfg_tr["trailer"]
+    rc_s = control.trailer_path_check([(0.0, -float(i), 100.0 - i) for i in range(80)],
+                                      0.0, 0.0, tp_j)
+    ck("挂车路径检查:直线不越界不让线", rc_s["cut_m"] == 0.0 and rc_s["shift_m"] == 0.0,
+       "cut=%.3f shift=%.3f" % (rc_s["cut_m"], rc_s["shift_m"]))
+    rc_r = control.trailer_path_check(_arc(30.0), 0.0, 0.0, tp_j)
+    ck("挂车路径检查:右弯 R30 内切越界(cut>0)且向左让线",
+       rc_r["cut_m"] > 0.2 and rc_r["shift_m"] > 0.1, "cut=%.3f shift=%.3f" % (rc_r["cut_m"], rc_r["shift_m"]))
+    # 让线在路径右法线方向为负(左)
+    _j = 40
+    _dx, _dz = rc_r["pts"][_j][0] - _arc(30.0)[_j][0], rc_r["pts"][_j][1] - _arc(30.0)[_j][1]
+    _tx, _tz = _arc(30.0)[_j + 1][0] - _arc(30.0)[_j][0], _arc(30.0)[_j + 1][1] - _arc(30.0)[_j][1]
+    _ln = math.hypot(_tx, _tz)
+    _lat = _dx * (-_tz / _ln) + _dz * (_tx / _ln)
+    ck("挂车路径检查:右弯让线方向为左(lat<0)", _lat < -0.05, "lat=%.3f" % _lat)
+    rc_l = control.trailer_path_check(_arc(-30.0), 0.0, 0.0, tp_j)
+    ck("挂车路径检查:左弯 cut<0 对称", rc_l["cut_m"] < -0.2 and rc_l["shift_m"] > 0.1,
+       "cut=%.3f shift=%.3f" % (rc_l["cut_m"], rc_l["shift_m"]))
+    rc_b = control.trailer_path_check(_arc(100.0), 0.0, 0.0, tp_j)
+    ck("挂车路径检查:R100 大弯不触发", rc_b["shift_m"] == 0.0, "cut=%.3f" % rc_b["cut_m"])
+    rc_c = control.trailer_path_check(_arc(30.0), 0.0, 0.0, tp_j)
+    _kmax = control.max_curvature_ahead(rc_c["pts"], 0, 60.0)
+    ck("挂车路径检查:让线后路径曲率不失控", _kmax < 2.0 / 30.0, "κ=%.4f (1/R=%.4f)" % (_kmax, 1 / 30.0))
+    rc_off = dict(tp_j, path_check=False)
+    c2 = copy.deepcopy(cfg_tr); c2["trailer"]["path_check"] = False
+    st_curve = dict(state(speed=10.0), **{"truck.world.placement": [0.0, 0.0, 0.0, 0.0],
+                                          "trailer.0.connected": True,
+                                          "trailer.0.world.placement": [0.0, 0.0, 9.0, 0.0, 0.0, 0.0]})
+    r_on = control.plan(st_curve, _arc(30.0), [], [], cfg_tr)
+    r_off2 = control.plan(st_curve, _arc(30.0), [], [], c2)
+    ck("plan 接入挂车路径检查:越界时让线并写 tag",
+       r_on["trailer_shift_m"] > 0.1 and "让线" in r_on["tag"] and r_off2["trailer_shift_m"] == 0.0,
+       "on shift=%.2f off shift=%.2f" % (r_on["trailer_shift_m"], r_off2["trailer_shift_m"]))
+    ck("plan:无挂车时不跑路径检查", r_nt["trailer_shift_m"] == 0.0 and r_nt["trailer_cut_m"] == 0.0)
+    # 与超车路径不冲突:不超车(overtake 关闭)时参考线正常
+    ck("参数校验:trailer.path_* 合法", io.check_param("trailer.path_max_slope", 0.03) is None
+       and io.check_param("trailer.path_gain", 0.8) is None)
+
+    # 车道数:map_lanes 偏移反推 + lanes_ahead
+    lanes_j = {(1, 2): (6.75, -2.25), (2, 3): (11.25, -2.25), (3, 4): (2.25, 2.25)}
+    cnt = io.lane_counts_from_offsets(lanes_j)
+    ck("车道数反推:双车道单行/三车道单行/双向一车道",
+       cnt[(1, 2)][0] == 2 and cnt[(2, 3)][0] == 3 and cnt[(3, 4)] == (1, 1), repr(cnt))
+    tab_j = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -100.0), 3: (0.0, 0.0, -200.0),
+             4: (0.0, 0.0, -300.0)}
+    rte_j = [(1, 400.0, 0.0), (2, 300.0, 0.0), (3, 200.0, 0.0), (4, 100.0, 0.0)]
+    la = io.lanes_ahead(rte_j, tab_j, cnt, 0.0, -50.0, 120.0)
+    ck("lanes_ahead:当前段 2 车道,前方 120m 内最少 2",
+       la["lanes_now"] == 2 and la["lanes_min"] == 2, repr(la))
+    la2 = io.lanes_ahead(rte_j, tab_j, cnt, 0.0, -50.0, 260.0)
+    ck("lanes_ahead:看满 260m 后遇到单车道 -> min=1",
+       la2["lanes_now"] == 2 and la2["lanes_min"] == 1, repr(la2))
+    la3 = io.lanes_ahead([(1, 100.0, 0.0)], tab_j, cnt, 0.0, -50.0, 120.0)
+    ck("lanes_ahead:剩余路线不足 2 节点 -> 0", la3["lanes_now"] == 0, repr(la3))
+    ck("lanes_ahead:没车道数 -> 0", io.lanes_ahead(rte_j, tab_j, None, 0, -50, 120)["lanes_now"] == 0)
+
+    print("=" * 78)
+    print("K. 高速条件超车(状态机 / 变道路径 / 间隙检查)")
+    print("=" * 78)
+    cfg_oc = copy.deepcopy(CFG)
+    cfg_oc["route"]["lane_offset_m"] = 0.0
+    cfg_oc["overtake"]["enabled"] = True
+    cfg_oc["overtake"]["min_speed_mps"] = 15.0
+    oc = control.Overtake()
+    # 车放在原点朝北:x=0 为右车道中心,x=-4.5 为左车道中心,前车 lon=20 -> 世界 z=-20
+    st_oc = dict(state(speed=20.0, limit=30.0), **{"truck.world.placement": [0.0, 0.0, 0.0, 0.0]})
+    st_oc_left = dict(st_oc, **{"truck.world.placement": [-4.5, 0.0, 0.0, 0.0]})
+    pts_oc = [(0.0, -float(i), 500.0 - i) for i in range(400)]
+    lanes_2 = {"lanes_now": 2, "lanes_min": 2, "ahead_m": 300.0}
+    slow = veh(20.0, lat=0.0, speed=15.0, vid=1)
+    r0 = control.plan(st_oc, pts_oc, [], [slow], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("满足条件 -> 进入向左变道", oc.phase == "change_left" and r0["overtake"] == "超车变道",
+       "phase=%s steer=%.3f %s" % (oc.phase, r0["steer"], r0["tag"]))
+    ck("变道时向左打方向(steer>0,右转符号为负)", r0["steer"] > 0.0, "steer=%.4f" % r0["steer"])
+    for _ in range(60):
+        control.plan(st_oc, pts_oc, [], [slow], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("变道完成 -> 进入左侧超越", oc.phase == "passing", "phase=%s" % oc.phase)
+    # 车已在左车道(x=-4.5),原车道慢车(lat=+4.5)不在跟车走廊内 -> 不被它限速
+    r1 = control.plan(st_oc_left, pts_oc, [], [slow], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("超越时不受原车道慢车限速", "跟车" not in (r1["bind"] or ""),
+       "bind=%s v=%.1f" % (r1["bind"], r1["v_target"]))
+    # 被超越的慢车还在右道车体前方 20m(并排/未拉开) -> 留在左道
+    r2 = control.plan(st_oc_left, pts_oc, [], [slow], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("右道被超车辆未拉开 -> 继续留在左道", oc.phase == "passing", "phase=%s" % oc.phase)
+    # 被超越的车已落到车后 30m -> 右道安全,可以回去
+    passed = veh(-30.0, lat=0.0, speed=15.0, vid=6)
+    r3 = control.plan(st_oc_left, pts_oc, [], [passed], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("右道已空 -> 进入回原车道且向右打方向(steer<0)",
+       oc.phase == "returning" and r3["steer"] < 0.0, "phase=%s steer=%.4f" % (oc.phase, r3["steer"]))
+    for _ in range(80):
+        control.plan(st_oc_left, pts_oc, [], [passed], cfg_oc, overtake=oc, lanes=lanes_2, dt=0.1)
+    ck("回原车道完成 -> idle + 冷却中", oc.phase == "idle" and oc.cooldown > 0.0,
+       "phase=%s cd=%.1f" % (oc.phase, oc.cooldown))
+    # 右道后方 15m 有车(车距不足) -> 也不回
+    o_back = control.Overtake()
+    o_back.phase = "passing"
+    r_b = control.plan(st_oc_left, pts_oc, [], [veh(-15.0, lat=0.0, speed=15.0, vid=7)],
+                       cfg_oc, overtake=o_back, lanes=lanes_2, dt=0.1)
+    ck("右道后方车距不足 -> 继续留在左道", o_back.phase == "passing", "phase=%s" % o_back.phase)
+
+    # 各种不满足条件的情况(车在原点右车道)
+    def _idle_after(traffic, lanes_i, st_i=None, sems_i=()):
+        o2 = control.Overtake()
+        r = control.plan(st_i or st_oc, pts_oc, list(sems_i), traffic,
+                         cfg_oc, overtake=o2, lanes=lanes_i, dt=0.1)
+        return o2.phase == "idle", r
+
+    ok_idle, r_i = _idle_after([slow], {"lanes_now": 1, "lanes_min": 1})
+    ck("单车道不超车", ok_idle and "2车道" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    ok_idle, r_i = _idle_after([slow], {"lanes_now": 2, "lanes_min": 1})
+    ck("前方车道减少不超车", ok_idle and "车道减少" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    ok_idle, r_i = _idle_after([veh(20.0, lat=0.0, speed=21.0)], lanes_2)
+    ck("前车不慢不超车", ok_idle and "前车不慢" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    ok_idle, r_i = _idle_after([], lanes_2)
+    ck("本车道无前车不超车", ok_idle and "无前车" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    st_slow = dict(st_oc, **{"truck.speed": 10.0})
+    ok_idle, r_i = _idle_after([slow], lanes_2, st_slow)
+    ck("车速未达高速门槛不超车", ok_idle and "高速门槛" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    # 左车道有车(侧方) -> 不开始
+    left_car = veh(-5.0, lat=-4.5, speed=22.0, vid=4)
+    ok_idle, r_i = _idle_after([slow, left_car], lanes_2)
+    ck("左车道有车不开始超车", ok_idle and ("车" in (r_i["overtake_why"] or "")), r_i["overtake_why"])
+    # 左车道后方快车逼近 -> 不开始
+    fast_back = veh(-40.0, lat=-4.5, speed=26.0, vid=5)
+    ok_idle, r_i = _idle_after([slow, fast_back], lanes_2)
+    ck("左车道后方快车不开始超车", ok_idle and "快车" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    # 前方红灯 -> 不开始
+    ok_idle, r_i = _idle_after([slow], lanes_2, sems_i=[sem(40.0)])
+    ck("前方红灯不超车", ok_idle and "灯/闸" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
+    # 前方急弯 -> 不开始
+    curve_oc = [(0.0, 0.0, 100.0), (0.0, -20.0, 80.0), (14.0, -34.0, 40.0), (30.0, -40.0, 0.0)]
+    o3 = control.Overtake()
+    r_cv = control.plan(st_oc, [(0.0, -float(i), 500.0 - i) for i in range(10)] + curve_oc[1:],
+                        [], [slow], cfg_oc, overtake=o3, lanes=lanes_2, dt=0.1)
+    ck("前方急弯不超车", o3.phase == "idle" and "急弯" in (r_cv["overtake_why"] or ""),
+       r_cv["overtake_why"])
+
+    # 变道路径几何:左偏移 -4.5m,平滑过渡,终点落在左车道中心,首点偏移≈0
+    base_l = [(0.0, -float(i), 100.0 - i) for i in range(120)]
+    lp = control.lane_change_path(base_l, 0.0, -4.5, 60.0)
+    ck("lane_change_path:首点仍在原车道(≈0)", abs(lp[0][0]) < 0.05, "x0=%.3f" % lp[0][0])
+    ck("lane_change_path:60m 后到达左车道中心(-4.5)", abs(lp[61][0] + 4.5) < 0.05,
+       "x61=%.3f" % lp[61][0])
+    ck("lane_change_path:终点保持在左车道", abs(lp[-1][0] + 4.5) < 0.05, "xend=%.3f" % lp[-1][0])
+    mid = lp[30][0]
+    ck("lane_change_path:中途在 0 和 -4.5 之间(S 形)", -4.5 < mid < 0.0, "x30=%.3f" % mid)
+    ck("lane_change_path:无横向阶跃", max(abs(lp[k + 1][0] - lp[k][0]) for k in range(len(lp) - 1)) < 0.2)
+    ck("lane_change_path:偏移 0 时原样返回", control.lane_change_path(base_l, 0.0, 0.0, 60.0) == base_l)
+
+    # overtake.enabled=false(默认)时,Overtake 传入也不生效,行为与旧版一致
+    cfg_oc_off = copy.deepcopy(CFG)
+    cfg_oc_off["route"]["lane_offset_m"] = 0.0
+    o4 = control.Overtake()
+    r_off = control.plan(st_oc, pts_oc, [], [slow], cfg_oc_off, overtake=o4, lanes=lanes_2, dt=0.1)
+    ck("overtake.enabled=false:不超车且 tag 无超车", o4.phase == "idle" and "超车" not in r_off["tag"], r_off["tag"])
+    # 不带 overtake 参数(旧调用方式)也不受影响
+    r_old = control.plan(st_oc, pts_oc, [], [slow], cfg_oc_off)
+    ck("旧调用方式(不传 overtake/lanes)行为不变", r_old["overtake"] == "" and "超车" not in r_old["tag"])
+
+    print("=" * 78)
     print("通过 %d,失败 %d" % (PASS, FAIL))
     print("ALL PASS" if FAIL == 0 else "SOME FAILED —— 不要上车,先修")
     return 0 if FAIL == 0 else 1

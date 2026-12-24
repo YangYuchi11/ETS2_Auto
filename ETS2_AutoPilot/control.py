@@ -258,11 +258,13 @@ def light_speed_limit(sems, x, z, heading, cfg):
 
 
 # ------------------------------ 跟车 ------------------------------
-def follow_speed_limit(traffic, x, z, heading, speed, cfg):
+def follow_speed_limit(traffic, x, z, heading, speed, cfg, lane_offset=0.0):
     """-> (限速 m/s 或 INF, 说明, 净间距 m 或 None)。
 
     车头与它的每个挂车都当作独立矩形逐个算,**取最靠后的那个后保险杠**。
     否则前方是"牵引车+挂车"时,只算车头会把净间距高估一整个挂车长度。
+    lane_offset: 本车所处车道的中心在车体系里的横向位置(右为正)。默认 0;
+    超车时由 plan 传入目标车道相对车体的位置,避免把原车道的慢车当成前车。
     """
     if not cfg["enabled"]:
         return INF, None, None
@@ -275,7 +277,7 @@ def follow_speed_limit(traffic, x, z, heading, speed, cfg):
             lon, lat = to_ego(x, z, heading, p["x"], p["z"])
             if lon <= 0.0 or lon > cfg["horizon_m"]:
                 continue
-            if abs(lat) > cfg["lane_half_width_m"]:
+            if abs(lat - lane_offset) > cfg["lane_half_width_m"]:
                 continue
             tfx, tfz = quat_forward_xz(p["q"])
             tnorm = math.hypot(tfx, tfz) or 1.0
@@ -292,6 +294,393 @@ def follow_speed_limit(traffic, x, z, heading, speed, cfg):
         return 0.0, "前车过近 %.1fm 紧急制动" % lead_gap, lead_gap
     v = max(0.0, lead["speed"] + cfg["kp_gap"] * (lead_gap - desired))
     return v, "跟车 间距%.1fm(期望%.1fm)" % (lead_gap, desired), lead_gap
+
+
+def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0):
+    """-> (前车 dict 或 None, 净间距)。超车判定用:看本车道最近同向前车。"""
+    if not traffic:
+        return None, None
+    ofx, ofz = heading_forward_xz(heading)
+    onorm = math.hypot(ofx, ofz) or 1.0
+    lead, lead_gap = None, INF
+    for t in traffic:
+        parts = [t] + list(t.get("trailers") or ())
+        for p in parts:
+            lon, lat = to_ego(x, z, heading, p["x"], p["z"])
+            if lon <= 0.0 or lon > cfg["horizon_m"]:
+                continue
+            if abs(lat - lane_offset) > cfg["lane_half_width_m"]:
+                continue
+            tfx, tfz = quat_forward_xz(p["q"])
+            tnorm = math.hypot(tfx, tfz) or 1.0
+            if (ofx * tfx + ofz * tfz) / (onorm * tnorm) < cfg["same_dir_dot"]:
+                continue
+            gap = lon - cfg["ego_front_m"] - p["len"] * 0.5
+            if gap < lead_gap:
+                lead, lead_gap = t, gap
+    return lead, (lead_gap if lead is not None else None)
+
+
+def lane_clearance(traffic, x, z, heading, speed, half_w, center_lat,
+                   behind_m, ahead_m, fast_back_m=0.0, closing_mps=3.0):
+    """目标车道(中心 center_lat、半宽 half_w,车体系)在 [-behind_m, ahead_m] 内是否无车,
+    以及后方 fast_back_m 内是否有同向快车逼近。-> (bool, 原因或 None)。"""
+    for t in traffic:
+        parts = [t] + list(t.get("trailers") or ())
+        for p in parts:
+            lon, lat = to_ego(x, z, heading, p["x"], p["z"])
+            if abs(lat - center_lat) > half_w:
+                continue
+            if -behind_m <= lon <= ahead_m:
+                return False, "目标车道有车(纵向%.0fm)" % lon
+            if fast_back_m > behind_m and -fast_back_m <= lon < -behind_m:
+                spd = t.get("speed", 0.0) or 0.0
+                if spd - speed > closing_mps:
+                    return False, "后方快车逼近(%.0fm,快%.0fm/s)" % (
+                        -lon, spd - speed)
+    return True, None
+
+
+def _smooth01(t):
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _cum_dist(pts):
+    cum = [0.0]
+    for k in range(1, len(pts)):
+        cum.append(cum[-1] + math.hypot(pts[k][0] - pts[k - 1][0],
+                                        pts[k][1] - pts[k - 1][1]))
+    return cum
+
+
+def _shift_polyline(pts, vals):
+    """按每个顶点的平均法线直接偏移 vals[i] 米(右正,左负)。
+    不用 offset_polyline 的斜接交点:缓弯(转角极小)上偏移量沿路变化时,
+    交点会滑移十几米,把路径拧出虚假曲率。这里逐点平移,绝不滑移。"""
+    n = len(pts)
+    if n < 2:
+        return list(pts)
+    seg_n = []
+    for k in range(n - 1):
+        dx, dz = pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]
+        L = math.hypot(dx, dz)
+        seg_n.append((-dz / L, dx / L) if L > 1e-9 else (0.0, 0.0))
+    out = []
+    for k in range(n):
+        if k == 0:
+            nx, nz = seg_n[0]
+        elif k == n - 1:
+            nx, nz = seg_n[-1]
+        else:
+            nx, nz = seg_n[k - 1][0] + seg_n[k][0], seg_n[k - 1][1] + seg_n[k][1]
+            ln = math.hypot(nx, nz)
+            if ln > 1e-9:
+                nx, nz = nx / ln, nz / ln
+            else:
+                nx, nz = seg_n[k]
+        o = vals[k]
+        out.append((pts[k][0] + o * nx, pts[k][1] + o * nz) + tuple(pts[k][2:]))
+    return out
+
+
+def _path_samples(pts, step_m, horizon_m):
+    """按里程等距重采样折线 -> [(x, z, tx, tz, s)],切线单位化。"""
+    cum = _cum_dist(pts)
+    total = cum[-1]
+    n = int(min(total, horizon_m) / step_m) + 1
+    out = []
+    j = 0
+    for k in range(n):
+        s = k * step_m
+        while j + 1 < len(pts) - 1 and cum[j + 1] < s:
+            j += 1
+        seg = cum[j + 1] - cum[j]
+        f = 0.0 if seg < 1e-9 else (s - cum[j]) / seg
+        f = 0.0 if f < 0.0 else (1.0 if f > 1.0 else f)
+        x0, z0 = pts[j][0], pts[j][1]
+        x1, z1 = pts[j + 1][0], pts[j + 1][1]
+        tx, tz = x1 - x0, z1 - z0
+        tl = math.hypot(tx, tz) or 1.0
+        out.append((x0 + (x1 - x0) * f, z0 + (z1 - z0) * f, tx / tl, tz / tl, s))
+    return out
+
+
+def trailer_path_check(pts, heading, trailer_heading, tp):
+    """运动学挂车路径检查 + 让线补偿(前进,单轴铰接模型)。
+
+    pts 从车当前位置(投影点)起沿基础路径向前。模型:挂车轴(距鞍座 L =
+    车长-前悬-后悬)始终被牵引车鞍座拖着走;逐点推演挂车朝向与车尾中心,
+    把车厢后两角投影到路径法线上,与 ±lane_half_m 比较得到越界量。
+    越界时把牵引车参考线向反方向平滑让线(最多 path_shift_max_m),并把让线
+    量按"挂车滞后"提前 lag 米,使牵引车提前靠外走。
+    -> {"cut_m": 让线前最大越界(右正/左负,m), "shift_m": 最大让线量(m), "pts": 新路径}
+    """
+    step = float(tp.get("path_step_m", 1.0))
+    horizon = float(tp.get("path_horizon_m", 60.0))
+    half_w = float(tp.get("body_half_width_m", 1.25))
+    length_m = float(tp.get("length_m", 13.6))
+    front_oh = float(tp.get("front_overhang_m", 1.6))
+    rear_oh = float(tp.get("rear_overhang_m", 2.5))
+    hitch_b = float(tp.get("hitch_behind_m", 3.2))
+    lane_half = float(tp.get("lane_half_m", 2.25))
+    gain = float(tp.get("path_gain", 0.8))
+    shift_max = float(tp.get("path_shift_max_m", 1.5))
+    L = max(1.0, length_m - front_oh - rear_oh)
+    if len(pts) < 2 or horizon <= 0.0:
+        return None
+    samples = _path_samples(pts, step, horizon)
+    if len(samples) < 3:
+        return None
+    th = heading if trailer_heading is None else trailer_heading
+    tfx, tfz = heading_forward_xz(th)
+    p0 = samples[0]
+    H0 = (p0[0] - p0[2] * hitch_b, p0[1] - p0[3] * hitch_b)
+    A = (H0[0] - tfx * L, H0[1] - tfz * L)
+    lag_n = int(round((L + rear_oh) / max(step, 0.1)))
+    over = [0.0] * len(samples)
+    cut_abs, cut_signed = 0.0, 0.0
+    for idx, (px, pz, tx, tz, s) in enumerate(samples):
+        Hk = (px - tx * hitch_b, pz - tz * hitch_b)
+        vx, vz = Hk[0] - A[0], Hk[1] - A[1]
+        d = math.hypot(vx, vz)
+        if d < 1e-9:
+            ux, uz = tfx, tfz
+        else:
+            ux, uz = vx / d, vz / d
+        A = (Hk[0] - ux * L, Hk[1] - uz * L)
+        tfx, tfz = ux, uz
+        tailx = A[0] - ux * rear_oh
+        tailz = A[1] - uz * rear_oh
+        rx, rz = -uz, ux
+        j_lo = max(0, idx - lag_n - 10)
+        j_hi = min(len(samples) - 1, idx + 2)
+        if j_lo > j_hi:
+            j_lo = j_hi
+        best_j, best_d2 = j_lo, INF
+        for j in range(j_lo, j_hi + 1):
+            q = samples[j]
+            ex, ez = tailx - q[0], tailz - q[1]
+            d2 = ex * ex + ez * ez
+            if d2 < best_d2:
+                best_d2, best_j = d2, j
+        q = samples[best_j]
+        nx, nz = -q[3], q[2]           # 路径右法线
+        lat_r = (tailx + rx * half_w - q[0]) * nx + (tailz + rz * half_w - q[1]) * nz
+        lat_l = (tailx - rx * half_w - q[0]) * nx + (tailz - rz * half_w - q[1]) * nz
+        ov_r = max(0.0, lat_r - lane_half)
+        ov_l = max(0.0, -lane_half - lat_l)
+        if ov_r > 0.0 or ov_l > 0.0:
+            signed = ov_r - ov_l        # 右越界为正、左越界为负
+            over[idx] = -signed         # 让线方向取反
+            if abs(signed) > cut_abs:
+                cut_abs, cut_signed = abs(signed), signed
+    if cut_abs < 1e-3:
+        return {"cut_m": 0.0, "shift_m": 0.0, "pts": pts}
+    # 让线量按挂车滞后提前:位置 i 处的量取未来 lag 范围内的**同号**最大值,
+    # 避免 S 弯反弯处把左右两个方向的让线叠加成尖角。
+    lead = [0.0] * len(samples)
+    win = lag_n + 4
+    for i in range(len(samples)):
+        seg = over[i:i + win + 1]
+        same = [v for v in seg if v * over[i] > 0.0]
+        lead[i] = max(same, key=abs) if same else 0.0
+    # 5m 滑动平均平滑,再乘增益并限幅
+    kwin = max(1, int(round(5.0 / max(step, 0.1))))
+    sm = []
+    for i in range(len(lead)):
+        lo, hi = max(0, i - kwin), min(len(lead), i + kwin + 1)
+        v = sum(lead[lo:hi]) / (hi - lo) * gain
+        sm.append(max(-shift_max, min(shift_max, v)))
+    # 横向位移的斜率限幅:相邻采样(step 米)让线量变化不超过 max_slope*step,
+    # 避免让线本身把路径扭出新曲率(否则 R=15 急弯补偿后更急)。
+    max_slope = float(tp.get("path_max_slope", 0.03))
+    lim = max_slope * max(step, 0.1)
+    for i in range(1, len(sm)):
+        sm[i] = max(sm[i - 1] - lim, min(sm[i - 1] + lim, sm[i]))
+    for i in range(len(sm) - 2, -1, -1):
+        sm[i] = max(sm[i + 1] - lim, min(sm[i + 1] + lim, sm[i]))
+    # 在原路径点上按实际弧长取值后再做一次斜率限幅(节点间距不均,不能只限采样数组)
+    cum = _cum_dist(pts)
+    vals = []
+    for k in range(len(pts)):
+        s = cum[k]
+        f = s / step
+        i0 = int(f)
+        if i0 >= len(sm) - 1:
+            v = sm[-1] if s > 0.0 else 0.0
+        else:
+            fr = f - i0
+            v = sm[i0] * (1.0 - fr) + sm[i0 + 1] * fr
+        vals.append(v)
+    for k in range(1, len(vals)):
+        ds = cum[k] - cum[k - 1]
+        d = max_slope * max(ds, 1e-6)
+        vals[k] = max(vals[k - 1] - d, min(vals[k - 1] + d, vals[k]))
+    for k in range(len(vals) - 2, -1, -1):
+        ds = cum[k + 1] - cum[k]
+        d = max_slope * max(ds, 1e-6)
+        vals[k] = max(vals[k + 1] - d, min(vals[k + 1] + d, vals[k]))
+    vals[0] = 0.0                    # 起点不动:车当前在投影点上,保持偏离判断不变
+    for k in range(1, len(vals)):
+        ds = cum[k] - cum[k - 1]
+        d = max_slope * max(ds, 1e-6)
+        vals[k] = max(vals[k - 1] - d, min(vals[k - 1] + d, vals[k]))
+    shift_m = max(abs(v) for v in vals)
+    if shift_m < 1e-3:
+        return {"cut_m": cut_signed, "shift_m": 0.0, "pts": pts}
+    return {"cut_m": cut_signed, "shift_m": shift_m,
+            "pts": _shift_polyline(pts, vals)}
+
+
+def lane_change_path(pts, cur_off, target_off, ramp_len):
+    """把路径横向从 cur_off 平滑过渡到 target_off(右为正),过渡长度 ramp_len(沿路里程)。
+    pts[0] 应在车投影点附近;返回新列表,保留第 2 位以后的字段。"""
+    if len(pts) < 2 or abs(target_off - cur_off) < 1e-3:
+        return list(pts)
+    cum = [0.0]
+    for k in range(1, len(pts)):
+        cum.append(cum[-1] + math.hypot(pts[k][0] - pts[k - 1][0],
+                                        pts[k][1] - pts[k - 1][1]))
+    vo = [cur_off + (target_off - cur_off) * _smooth01(d / ramp_len) for d in cum]
+    seg_off = [0.5 * (vo[k] + vo[k + 1]) for k in range(len(pts) - 1)]
+    return _io.offset_polyline(pts, seg_off)
+
+
+# ------------------------------ 高速超车 ------------------------------
+OV_PHASES = {"idle": None, "change_left": "超车变道", "passing": "左侧超越",
+             "returning": "超车回原车道"}
+
+
+class Overtake:
+    """条件超车状态机(有状态,由 runtime 持有并在每拍调用 update)。
+
+    idle -> change_left -> passing -> returning -> idle
+    只做保守的"左侧超车":条件不满足就不开始;一旦开始变道就完成变道,
+    在左车道等到右车道安全才回去。变道几何由 lane_change_path 生成。
+
+    所有横向量都在**本车体系、以基础(右车道)路线中心为 0**:
+      e        本车相对基础路线的带符号横向偏移(右正)
+      本车在右车道中心      → e=0
+      本车在左车道中心      → e=-lane_width
+      目标车道中心在本车体系中的横向位置 = target - e
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.phase = "idle"
+        self.t = 0.0
+        self.cooldown = 0.0
+        self.target = 0.0
+        self.why = ""
+
+    def label(self):
+        return OV_PHASES.get(self.phase)
+
+    def _ramp_time(self, speed, oc):
+        return max(1.2, oc["lane_change_len_m"] / max(speed, 3.0))
+
+    def update(self, x, z, heading, speed, traffic, cfg, lanes, v_free,
+               why_light, arriving, d_sharp, e, dt, rear_extra=0.0):
+        """每拍调用 -> (target, 说明)。target=0 表示右车道, -lane_width 表示左车道。
+        e: 本车相对基础路线的带符号横向偏移(右正)。"""
+        oc = cfg.get("overtake") or {}
+        fc = cfg["follow"]
+        lw = oc["lane_width_m"]
+        self.why = ""
+        if self.cooldown > 0.0:
+            self.cooldown -= dt
+        target = self.target
+
+        if self.phase == "idle":
+            target = 0.0
+            if self.cooldown > 0.0:
+                self.why = "超车冷却中"
+                return 0.0, self.why
+            if arriving:
+                self.why = "接近终点"
+                return 0.0, self.why
+            if why_light:
+                self.why = "前方灯/闸"
+                return 0.0, self.why
+            if d_sharp is not None and d_sharp < oc.get("sharp_block_m", 100.0):
+                self.why = "前方急弯"
+                return 0.0, self.why
+            li = lanes or {}
+            if int(li.get("lanes_now", 0)) < int(oc["min_lanes"]):
+                self.why = "本方向不足%d车道" % int(oc["min_lanes"])
+                return 0.0, self.why
+            if int(li.get("lanes_min", 0)) < int(oc["min_lanes"]):
+                self.why = "前方%.0fm内车道减少/路口" % oc["check_ahead_m"]
+                return 0.0, self.why
+            if speed < oc["min_speed_mps"] or v_free < oc["min_speed_mps"]:
+                self.why = "车速未达高速门槛"
+                return 0.0, self.why
+            lead, gap = lead_in_lane(traffic, x, z, heading, fc, -e)
+            if lead is None or gap is None:
+                self.why = "本车道无前车"
+                return 0.0, self.why
+            if gap > oc["trigger_gap_m"]:
+                self.why = "前车距离%.0fm偏大" % gap
+                return 0.0, self.why
+            if v_free - lead["speed"] < oc["trigger_speed_diff_mps"]:
+                self.why = "前车不慢/无超车余量"
+                return 0.0, self.why
+            center = -lw - e                          # 左车道中心(车体系)
+            ok, why = lane_clearance(
+                traffic, x, z, heading, speed, oc["clear_half_width_m"], center,
+                oc["clear_behind_m"] + rear_extra, oc["clear_ahead_m"],
+                oc["fast_back_m"], oc["closing_mps"])
+            if not ok:
+                self.why = why
+                return 0.0, self.why
+            self.phase = "change_left"
+            self.t = 0.0
+            self.target = -lw
+            self.why = "向左变道"
+            return self.target, self.why
+
+        if self.phase == "change_left":
+            self.target = -lw
+            self.t += dt
+            if self.t >= self._ramp_time(speed, oc):
+                self.phase = "passing"
+                self.t = 0.0
+            self.why = "向左变道"
+            return self.target, self.why
+
+        if self.phase == "passing":
+            self.target = -lw
+            self.t += dt
+            center = -e                               # 右车道中心(车体系)
+            ok, _why = lane_clearance(
+                traffic, x, z, heading, speed, oc["clear_half_width_m"], center,
+                oc["clear_behind_m"] + rear_extra, oc["return_ahead_m"],
+                oc["fast_back_m"], oc["closing_mps"])
+            timed_out = self.t >= oc["max_pass_s"]
+            if ok or timed_out:
+                self.phase = "returning"
+                self.t = 0.0
+                self.target = 0.0
+                self.why = "超车超时,回原车道" if (timed_out and not ok) else "右道安全,回原车道"
+                return self.target, self.why
+            self.why = "左侧超越中"
+            return self.target, self.why
+
+        if self.phase == "returning":
+            self.target = 0.0
+            self.t += dt
+            if self.t >= 0.6 * self._ramp_time(speed, oc):
+                self.phase = "idle"
+                self.t = 0.0
+                self.cooldown = oc["cooldown_s"]
+            self.why = "返回原车道"
+            return self.target, self.why
+
+        self.reset()
+        return 0.0, ""
 
 
 # ------------------------------ 融合 ------------------------------
@@ -338,7 +727,8 @@ def failsafe(state, cfg, tag, **kw):
     """
     S = cfg["speed"]
     out = {"steer": 0.0, "throttle": 0.0, "brake": 0.0, "v_target": 0.0, "bind": None,
-           "off_m": None, "remaining_m": None, "lead_gap_m": None, "failsafe": True}
+           "off_m": None, "remaining_m": None, "lead_gap_m": None, "failsafe": True,
+           "trailer": False, "hitch_deg": None, "overtake": ""}
     out.update(kw)
     out["tag"] = tag
     if state.get("frame.paused") is True:
@@ -349,9 +739,36 @@ def failsafe(state, cfg, tag, **kw):
     return out
 
 
-def plan(state, pts, sems, traffic, cfg, mppi=None):
-    """-> dict(steer, throttle, brake, tag, v_target, bind, off_m, remaining_m, lead_gap_m)。
-    异常工况一律进入 failsafe(刹停),不是全松。"""
+def _trailer_params(cfg, state):
+    """带挂车时对速度/跟车参数的缩放。
+    -> (a_lat_scale, gap_add_m, trailer, hitch_deg, trailer_heading)"""
+    tr = _io.own_trailers(state)
+    if not tr:
+        return 1.0, 0.0, False, None, None
+    tp = cfg.get("trailer") or {}
+    if not tp.get("enabled", True):
+        return 1.0, 0.0, False, None, None
+    return (float(tp.get("a_lat_scale", 0.65)),
+            float(tp.get("follow_gap_add_m", 6.0)),
+            True, _io.hitch_angle_deg(state.get("truck.world.placement", [0, 0, 0, 0])[3], tr),
+            tr[0]["heading"])
+
+
+def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, dt=None):
+    """-> dict(steer, throttle, brake, tag, v_target, bind, off_m, remaining_m, lead_gap_m,
+              trailer, hitch_deg, overtake)。
+    异常工况一律进入 failsafe(刹停),不是全松。
+    带挂车(state 里有已连接的自车 trailer.#.world.placement)时:
+      - 横向加速度上限/最高车速按 trailer.a_lat_scale / cap_scale 自动收紧,
+        跟车距离按 trailer.follow_gap_add_m 加大(只对纵向,不改变路线几何);
+      - 折角 |hitch_deg| > trailer.max_hitch_deg 时按 0.6 倍限速并给提示。
+    overtake: control.Overtake 实例(有状态);给定时在高速多车道满足条件时左侧超车,
+    返回的 target_off 已体现在 steer/路径里,并在 tag 里标明阶段。
+    lanes: io.lanes_ahead 的结果(前方本方向最少车道数),没有则不做超车。"""
+    oc_cfg = cfg.get("overtake") or {}
+    ctrls = cfg.get("controller") or {}
+    mode = ctrls.get("mode", "pure_pursuit")
+    oc_on = bool(oc_cfg.get("enabled")) and overtake is not None
     if state.get("frame.paused") is True:
         return failsafe(state, cfg, "游戏已暂停")
     if not pts or len(pts) < 3:
@@ -363,6 +780,7 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
     x, z, heading = place[0], place[2], place[3]
     speed = state.get("truck.speed", 0.0)
     R, S = cfg["route"], cfg["speed"]
+    a_lat_scale, gap_add, has_trailer, hitch_deg, trailer_head = _trailer_params(cfg, state)
 
     # 车道偏移已经在 io.route_points() 里按每段道路的车道数据做好(路口段用 lane_offset_m 兜底)
     pts, approach_off = align_route_to_ego(pts, x, z, heading, R)
@@ -373,8 +791,11 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
         off = approach_off
     at_end = (remaining <= 1e-6 and j >= len(pts) - 2) or \
         (j >= len(pts) - 2 and t >= 0.999)
+    if oc_on and (at_end or remaining <= R.get("arrive_m", 60.0)):
+        overtake.reset()
     if off > R["off_route_m"] and not (at_end and off <= R.get("arrive_m", 60.0)):
-        return failsafe(state, cfg, "偏离路线 %.1fm,安全停车" % off, off_m=off)
+        return failsafe(state, cfg, "偏离路线 %.1fm,安全停车" % off, off_m=off,
+                        trailer=has_trailer, hitch_deg=hitch_deg)
     # 路线缓存过期检查:ETS2LA 插件只在"路线项数变化"时才重写 Local\ETS2LARoute。
     # 如果中途改了导航/任务但项数恰好相同(如都是 9 项),共享内存里还是旧路线,
     # 会出现"车头明明朝着游戏导航、缓存却说方向反了 178°"的假象。
@@ -392,7 +813,7 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
         if diff > R.get("stale_route_m", 80.0) and diff > 0.30 * max(nav_dist, remaining, 1.0):
             return failsafe(state, cfg,
                             "导航路线缓存过期(游戏剩余%.0fm,缓存路线%.0fm),请重启游戏刷新插件路线再试" % (nav_dist, remaining),
-                            off_m=off)
+                            off_m=off, trailer=has_trailer, hitch_deg=hitch_deg)
     # 朝向校验:车头必须大致顺着路线走。朝向反了/被手动调头后,纯跟踪会打满方向原地乱转,
     # 必须直接刹停交还,不能给油。
     # 切线取前方约 6m 的路线方向,而不是紧邻的下一个点——稠密轨迹在节点衔接处可能有
@@ -424,22 +845,77 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
             if ang > R.get("heading_tol_deg", 120.0):
                 return failsafe(state, cfg,
                                 "车头朝向与路线夹角 %.0f°(方向反了?),安全停车,请接管调头" % ang,
-                                off_m=off)
+                                off_m=off, trailer=has_trailer, hitch_deg=hitch_deg)
     # 从车的投影点开始重新起算剩余路径,前视/曲率都从投影点往前走
-    pts = [(projx, projz, remaining)] + list(pts[j + 1:])
+    base_pts = [(projx, projz, remaining)] + list(pts[j + 1:])
     i = 0
 
-    v_curve, d_sharp = curve_speed_limit(pts, i, S)
+    S_eff = dict(S)
+    if has_trailer:
+        S_eff["a_lat_max_mps2"] = S["a_lat_max_mps2"] * a_lat_scale
+        S_eff["cap_mps"] = S["cap_mps"] * float((cfg.get("trailer") or {}).get("cap_scale", 1.0))
+        if hitch_deg is not None and abs(hitch_deg) > float((cfg.get("trailer") or {}).get("max_hitch_deg", 60.0)):
+            S_eff["cap_mps"] *= 0.6
+    v_curve, d_sharp = curve_speed_limit(base_pts, i, S_eff)
+
+    # ---- 超车:先决定目标车道,再据此生成参考路径 ----
+    # 不超车时 base_pts 就是原来的右车道路径,行为与旧版完全一致。
+    # 横向坐标统一为"车体系里相对基础路线的偏移,右正";车体到基础路线的横向偏移 e
+    # 由 to_ego(车, 路线投影点) 取 lat 分量。
+    e_now = 0.0
+    if oc_on or (lanes is not None):
+        # 基础路线在车体处的前方一点(投影点本身),其横向位置即 -e
+        e_now = -to_ego(x, z, heading, projx, projz)[1]
+    v_free = min(S_eff["cap_mps"], v_curve)
+    nav = state.get("truck.navigation.speed.limit", 0.0) or INF
+    v_nav = nav + S["limit_offset_mps"] if nav != INF else INF
+    v_free = min(v_free, v_nav)
+    v_light, why_light = light_speed_limit(sems, x, z, heading, cfg["traffic_light"])
+    arriving_now = remaining < R["arrive_m"]
+    ov_label = ""
+    ov_target = 0.0
+    lane_off = 0.0                      # 当前车体相对参考路径的横向偏移(右为正,用于跟车走廊)
+    if oc_on:
+        rear_extra = float(oc_cfg.get("own_trailer_extra_m", 0.0)) if has_trailer else 0.0
+        ov_target, _ov_why = overtake.update(
+            x, z, heading, speed, traffic, cfg, lanes, v_free,
+            why_light, arriving_now, d_sharp, e_now,
+            dt if dt is not None else 1.0, rear_extra=rear_extra)
+        ov_label = overtake.label() or ""
+        if ov_label:
+            # 当前阶段目标车道中心(相对基础路线,右正):左 -lw,右 0
+            tgt_abs = ov_target
+            start_abs = e_now                        # 当前车实际所在横向位置
+            if abs(tgt_abs - start_abs) > 1e-3:
+                ramp = float(oc_cfg["lane_change_len_m"])
+                if overtake.phase == "returning":
+                    ramp = max(12.0, 0.6 * ramp)
+                base_pts = lane_change_path(base_pts, start_abs, tgt_abs, ramp)
+            # 车体系里目标车道中心的横向位置 = tgt_abs - e_now(右正),直接用作跟车走廊
+            lane_off = tgt_abs - e_now
+
+    pts = base_pts
+    # 带挂车:运动学挂车路径检查。沿前方路径推演挂车后轴/车尾轨迹,车尾越出
+    # 车道横向范围时把牵引车参考线向弯道外侧平滑让一点(超前于挂车滞后)。
+    trailer_cut_m = 0.0
+    trailer_shift_m = 0.0
+    if has_trailer and (cfg.get("trailer") or {}).get("path_check", True):
+        tpc = trailer_path_check(base_pts, heading, trailer_head, cfg.get("trailer") or {})
+        if tpc is not None:
+            trailer_cut_m = tpc["cut_m"]
+            trailer_shift_m = tpc["shift_m"]
+            if trailer_shift_m > 0.0:
+                pts = tpc["pts"]
     L = R["lookahead_min_m"] + R["lookahead_k_s"] * max(speed, 0.0)
     if d_sharp is not None:
         # 临近急转点缩短前视,减少纯跟踪切内弯压路缘
         L = min(L, max(3.0, 0.35 * d_sharp + 2.0))
     px, pz = lookahead_point(pts, i, L)
     steer, _k = pure_pursuit(x, z, heading, px, pz, cfg["steering"])
-    nav = state.get("truck.navigation.speed.limit", 0.0) or INF
-    v_nav = nav + S["limit_offset_mps"] if nav != INF else INF
 
-    cands = [("硬上限", S["cap_mps"]), ("弯道", v_curve), ("游戏限速", v_nav)]
+    cands = [("硬上限", S_eff["cap_mps"]), ("弯道", v_curve), ("游戏限速", v_nav)]
+    if ov_label and overtake.phase in ("passing", "returning"):
+        cands.append(("超车加速", S_eff["cap_mps"] + float(oc_cfg.get("speed_boost_mps", 2.5))))
     arriving = remaining < R["arrive_m"]
     if arriving:
         # 终点前先压到 arrive_speed_mps,再按匀减速曲线随剩余距离降到 0,到终点停稳
@@ -448,18 +924,21 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
                     math.sqrt(2.0 * R.get("arrive_decel_mps2", 1.5) * d_rem))
         cands.append(("终点接近", v_arr))
 
-    v_light, why_light = light_speed_limit(sems, x, z, heading, cfg["traffic_light"])
     if why_light:
         cands.append((why_light, v_light))
+    fc_eff = dict(cfg["follow"])
+    if gap_add > 0.0:
+        fc_eff["min_gap_m"] = fc_eff["min_gap_m"] + gap_add
+        fc_eff["emergency_gap_m"] = fc_eff["emergency_gap_m"] + gap_add * 0.5
+        fc_eff["horizon_m"] = max(fc_eff["horizon_m"], fc_eff["min_gap_m"] + 40.0)
     v_follow, why_follow, gap_follow = follow_speed_limit(
-        traffic, x, z, heading, speed, cfg["follow"])
+        traffic, x, z, heading, speed, fc_eff, lane_offset=lane_off)
     if why_follow:
         cands.append((why_follow, v_follow))
 
     bind, v_target = min(cands, key=lambda kv: kv[1])
     v_target = max(v_target, 0.0)
 
-    mode = (cfg.get("controller") or {}).get("mode", "pure_pursuit")
     if mppi is not None and mode == "mppi":
         stop_lon = stop_line_lon(sems, x, z, heading, cfg["traffic_light"])
         lead_lon = (gap_follow + cfg["follow"]["ego_front_m"]
@@ -473,9 +952,23 @@ def plan(state, pts, sems, traffic, cfg, mppi=None):
         if v_target < 0.5 and speed < 0.5:
             steer, throttle, brake = 0.0, 0.0, S["hold_brake"]   # 停稳后回正并保持制动
 
-    tag = "%s | 目标%.0fkm/h | %s" % (
+    tr_note = ""
+    if has_trailer:
+        tr_note = " | 带挂车"
+        if hitch_deg is not None and abs(hitch_deg) > float((cfg.get("trailer") or {}).get("max_hitch_deg", 60.0)):
+            tr_note += " 折角%.0f°!" % hitch_deg
+        if trailer_shift_m > 0.0:
+            tr_note += " 让线%.1fm(挂车越界%.1fm)" % (trailer_shift_m, abs(trailer_cut_m))
+        elif abs(trailer_cut_m) > 0.15:
+            tr_note += " 挂车越界%.1fm!" % abs(trailer_cut_m)
+    ov_note = (" | " + (ov_label or "超车待命")) if oc_on else ""
+    tag = "%s | 目标%.0fkm/h | %s%s%s" % (
         ("终点%.0fm 准备接管" % remaining) if arriving else ("循迹 偏离%.1fm" % off),
-        v_target * 3.6, bind)
+        v_target * 3.6, bind, ov_note, tr_note)
     return {"steer": steer, "throttle": throttle, "brake": brake,
             "v_target": v_target, "bind": bind, "tag": tag,
-            "off_m": off, "remaining_m": remaining, "lead_gap_m": gap_follow}
+            "off_m": off, "remaining_m": remaining, "lead_gap_m": gap_follow,
+            "trailer": has_trailer, "hitch_deg": hitch_deg,
+            "trailer_cut_m": trailer_cut_m, "trailer_shift_m": trailer_shift_m,
+            "overtake": (ov_label or ("待命" if oc_on else "")),
+            "overtake_why": ("" if ov_label else (overtake.why if oc_on else ""))}

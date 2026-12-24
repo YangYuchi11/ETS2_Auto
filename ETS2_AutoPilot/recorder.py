@@ -77,8 +77,14 @@ class Recorder:
         same = (sig is not None and sig == self._sig)
         self._sig = sig
         st = {k: state[k] for k in KEYS if k in state}
+        for k in state:
+            if k.startswith("trailer.") and (k.endswith(".connected")
+                                            or k.endswith(".world.placement")):
+                st[k] = state[k]
         if "truck.world.placement" in st:
             st["truck.world.placement"] = [_r(v, 4) for v in st["truck.world.placement"]]
+        if "trailer.0.world.placement" in st and isinstance(st["trailer.0.world.placement"], list):
+            st["trailer.0.world.placement"] = [_r(v, 4) for v in st["trailer.0.world.placement"]]
         self._write({
             "t": "f", "ts": _r(time.time() if ts is None else ts, 3),
             "state": st,

@@ -18,7 +18,8 @@
     "lanes_file": "map_lanes.json",
     "turns_file": "map_turns.json",
     "curves_file": "map_roads.json",
-    "coord_scale": 1.0
+    "coord_scale": 1.0,
+    "lanes_meta_file": "map_lanes_meta.json"
   },
   "route": {
     "_comment": "lane_offset_m 只给路口/未知路段兜底;各条道路的右车道偏移按 map_lanes.json(由 make_map_lanes.py 生成)。",
@@ -126,6 +127,48 @@
     "emergency_gap_m": 4.0,
     "same_dir_dot": 0.5,
     "ego_front_m": 3.0
+  },
+  "trailer": {
+    "_comment": "本车带挂车:从 TruckTel trailer.#.connected / trailer.#.world.placement 自动识别(已连接才生效)。a_lat_scale 横向加速度上限缩放、cap_scale 最高车速缩放、follow_gap_add_m 跟车最小间距加量、max_hitch_deg 折角告警阈值(超过按 0.6 倍限速)。path_check 运动学挂车路径检查:沿前方 path_horizon_m 按 length_m(含前后悬 front/rear_overhang_m,鞍座在牵引车尾 hitch_behind_m 处)推演挂车车尾轨迹,车尾两角超出 lane_half_m 时把牵引车参考线向弯道外侧平滑让线(增益 path_gain,最多 path_shift_max_m)。",
+    "enabled": true,
+    "a_lat_scale": 0.65,
+    "cap_scale": 1.0,
+    "follow_gap_add_m": 6.0,
+    "max_hitch_deg": 60.0,
+    "path_check": true,
+    "path_horizon_m": 60.0,
+    "path_step_m": 1.0,
+    "length_m": 13.6,
+    "front_overhang_m": 1.6,
+    "rear_overhang_m": 2.5,
+    "hitch_behind_m": 3.2,
+    "body_half_width_m": 1.25,
+    "lane_half_m": 2.25,
+    "path_gain": 0.8,
+    "path_shift_max_m": 1.5,
+    "path_max_slope": 0.03
+  },
+  "overtake": {
+    "_comment": "高速左侧条件超车(默认关闭)。需同时满足:高速门槛、本方向≥min_lanes 车道且前方 check_ahead_m 内不减少、本车道有慢前车且在 trigger_gap_m 内、左车道侧后方 clear_behind_m / 前方 clear_ahead_m 内无车且后方 fast_back_m 内无快车逼近、前方无灯/急弯/终点。仅有 map_lanes.json 时车道数按偏移反推(可能偏保守)。",
+    "enabled": false,
+    "lane_width_m": 4.5,
+    "min_lanes": 2,
+    "min_speed_mps": 18.0,
+    "trigger_gap_m": 35.0,
+    "trigger_speed_diff_mps": 2.0,
+    "clear_behind_m": 25.0,
+    "clear_ahead_m": 45.0,
+    "fast_back_m": 60.0,
+    "closing_mps": 3.0,
+    "clear_half_width_m": 2.2,
+    "lane_change_len_m": 60.0,
+    "return_ahead_m": 30.0,
+    "speed_boost_mps": 2.5,
+    "max_pass_s": 30.0,
+    "cooldown_s": 8.0,
+    "sharp_block_m": 100.0,
+    "check_ahead_m": 120.0,
+    "own_trailer_extra_m": 12.0
   },
   "hotkeys": {
     "toggle_vk": 119,

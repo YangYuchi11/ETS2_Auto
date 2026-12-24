@@ -7,7 +7,7 @@
 - 平台:**Windows 64 位**(用了 Windows 命名共享内存与全局热键)
 - 生成日期:2026-12-23
 
-> **⚠️ 先读这段**:本包的数学与决策逻辑经过 **182 项离线自检全部通过**,但**没有在真实游戏里端到端跑过**。
+> **⚠️ 先读这段**:本包的数学与决策逻辑经过 **232 项离线自检全部通过**,但**没有在真实游戏里端到端跑过**。
 > 上车前务必按第 4–6 步走(自检 → 标定 → 只读观察),第一次实跑请选空旷场地、低速、短途,手放方向盘上。
 > **只在单机用。** 多数 VTC / 排行榜禁止自动驾驶。
 
@@ -36,7 +36,9 @@
 | 弯道限速、游戏限速 | 本包 ✅ |
 | 渡口 / 火车 | **你** |
 | 到终点进院 + 倒车入库交货 | **你**(距终点 60m 自动降速并提示接管) |
-| 超车、变道、转向灯 | 不做 |
+| 高速左侧条件超车(默认关闭,见 `overtake`) | 本包 ✅(可选) |
+| 挂车限速/间距自动收紧、折角告警 | 本包 ✅(自动识别) |
+| 转向灯、倒车入库、右超车 | 不做 |
 
 ---
 
@@ -56,14 +58,15 @@
 | **`sim.py`** | **闭环仿真台**:不开游戏就能对比/调参两种控制器 |
 | **`recorder.py`** | **行车记录**:每拍输入+决策落 JSONL,路线去重,超限自动滚动 |
 | **`replay.py`** | **回放**:拿真实记录离线重跑控制器,换参数/换控制器看差异 |
-| `selftest.py` | **离线自检 182 项**,不需要游戏/插件/地图 |
+| `selftest.py` | **离线自检 232 项**,不需要游戏/插件/地图 |
 | `check_env.py` | 环境自检:定位游戏、查两个插件、端口、共享内存、地图 |
 | `calibrate.py` | 转向量程/符号标定;`--watch` 只读观测坐标是否对齐 |
 | `make_map_nodes.py` | 把地图解析结果转成 `map_nodes.json`(**含必需的轴交换**) |
-| `make_map_lanes.py` | 从 parser 输出生成 `map_lanes.json`(每条路右车道中心相对中线的偏移) |
+| `make_map_lanes.py` | 从 parser 输出生成 `map_lanes.json`(每条路右车道中心偏移)与 `map_lanes_meta.json`(每方向车道数,超车判定用) |
 | `fetch_deps.py` | 下载/安装 TruckTel 插件 |
 | `map_nodes.json` | 地图节点表,**需要你自己生成**(第 3 步) |
 | `map_lanes.json` | 道路车道偏移表(已随包生成;换地图后重跑 `make_map_lanes.py`) |
+| `map_lanes_meta.json` | 道路车道数表(当前由偏移反推生成;重新跑 `make_map_lanes.py` 后为精确值) |
 | `map_turns.json` | 路口/内部 prefab 的真实车道导向线(来自地图 navCurves,65,845 对节点) |
 | `map_roads.json` | 弯曲道路中心线样条(来自节点位置+朝向的 Hermite 曲线,46,638 条) |
 | `vendor/trucktel/` | TruckTel 压缩包下载目录 |
@@ -202,7 +205,7 @@ python make_map_nodes.py my_dump.json --raw-fixed
 ## 第 4 步:自检
 
 ```bat
-python selftest.py       :: 离线,182 项。不需要游戏。必须 ALL PASS
+python selftest.py       :: 离线,232 项。不需要游戏。必须 ALL PASS
 python check_env.py      :: 需要游戏在跑。会逐项告诉你缺什么
 ```
 
@@ -445,7 +448,7 @@ python autopilot.py --dry         :: 纯控制台
 | `steering.scale` / `sign` | 1.0 / -1.0 | **必须标定**,见第 5 步 |
 | `route.lookahead_min_m` / `_k_s` | 6.0 / 0.7 | 画龙就加大;切弯太狠就减小 |
 | `steering.wheelbase_m` / `max_steer_rad` | 4.0 / 0.6 | 换车型 |
-| `speed.a_lat_max_mps2` | 2.5 | **带挂车必须调小**(2.0 或更低),否则弯道翻车 |
+| `speed.a_lat_max_mps2` | 2.5 | 带挂车时会自动按 `trailer.a_lat_scale`(默认 0.65)再压低;想更保守就调小 |
 | `speed.curve_lookahead_m` / `curve_brake_mps2` | 120 / 2.0 | 弯道提前减速的视距与刹车减速度(越小越保守) |
 | `speed.cap_mps` | 22.0(79km/h) | 硬上限 |
 | `speed.max_throttle` | 0.5 | 起步太猛就调小 |
@@ -487,7 +490,7 @@ python autopilot.py --dry         :: 纯控制台
 1. **红绿灯判定是保守启发式**:只看"前方 + 横向走廊内 + 非绿灯"就减速停车,**没有判断这盏灯是否管你这条车道**。
    所以复杂路口可能**误停**(安全但烦)。`traffic_light.facing_filter` 默认关闭;
    等你用 `--watch` 确认了灯朝向语义,再打开它来减少误停。**宁可误停,不闯红灯。**
-2. **不做避障、变道、超车**。跟车只处理同向同车道前车。
+2. **默认不做避障、变道、超车**。跟车只处理同向同车道前车;高速左侧超车需显式打开 `overtake.enabled`,仅覆盖同向≥2车道、无灯/急弯/终点的高速段,详见下文「本车挂车与高速超车」。
 3. **院内 / 渡口 / 路口内**游戏 GPS 与路线可能不可用,这些场景必须人工。
 4. **未端到端实测**。所有数据来源与结构已对照源码核实(见 `docs/数据来源与核实.md`),
    但真实路面行为需要你验证。
@@ -667,6 +670,68 @@ nominal 控制序列随机游走到饱和,再也出不来。改成**按排名给
 
 ---
 
+## 本车挂车与高速超车(2026-12-24 新增)
+
+### 本车挂车(自动识别,无需开关)
+
+以前只处理了**别人**车的挂车(跟车取后保险杠)。现在用 TruckTel 的
+`trailer.<0-9>.connected` / `trailer.<0-9>.world.placement`,挂上拖车后控制层自动:
+
+- **弯道降速**:`trailer.a_lat_scale`(默认 0.65)压横向加速度上限,过弯目标速度更低;
+- **最高车速**:`trailer.cap_scale` 缩放 `speed.cap_mps`;
+- **跟车加距**:最小/紧急间距 `+ trailer.follow_gap_add_m`(默认 6m),视距同步拉远;
+- **折角告警**:牵引车与第一节挂车折角 > `trailer.max_hitch_deg`(默认 60°)时限速再 ×0.6,tag 标"折角 xx°!";
+- **运动学挂车路径检查**(`trailer.path_check`,默认开):沿前方 `path_horizon_m`(60m)按单轴铰接模型
+  (轴距 = `length_m - front_overhang_m - rear_overhang_m`,鞍座在车尾 `hitch_behind_m` 处)
+  推演挂车轴与车尾轨迹,把车厢后两角与 `±lane_half_m` 比较;弯道里挂车切内圈越界时,
+  把牵引车参考线向弯道外侧平滑让线(最多 `path_shift_max_m` 1.5m,增益 `path_gain`,
+  变化率限幅 `path_max_slope`),并提前到挂车滞后之前;tag 显示"让线 x.xm(挂车越界 x.xm)";
+- 网页状态区显示"挂车 / 折角",俯视图车后画挂车。
+
+限制:挂车长度/质量 TruckTel 不给,所以不改循迹几何、不做挂车铰接动力学控制;倒车入库仍需人工。
+`trailer.enabled=false` 可关闭全部挂车处理。
+
+### 高速条件超车(默认关闭)
+
+`config.json` 里把 `overtake.enabled` 设为 `true` 后用。状态机
+`idle → change_left → passing → returning → idle`,只做保守的**左侧超车**:
+
+- **何时触发(全部满足)**:本方向≥`min_lanes` 条车道、前方 `check_ahead_m` 内不减少
+  (车道数见 `map_lanes_meta.json`);车速和可用限速≥`min_speed_mps`;本车道有慢前车
+  (间距≤`trigger_gap_m` 且慢≥`trigger_speed_diff_mps`);左车道 `[-clear_behind_m, clear_ahead_m]`
+  内无车、`fast_back_m` 内无快车逼近;前方无红灯/道闸/急弯、未接近终点。
+- **变道**:`lane_change_path()` 把右车道路径按 S 曲线平滑平移到左车道中心
+  (`lane_width_m` 默认 4.5m,过渡 `lane_change_len_m` 默认 60m),不改全局路线。
+- **超越/回位**:左道加速(`speed_boost_mps`),跟车走廊随目标车道移动;右道后方
+  `clear_behind_m` 与前向 `return_ahead_m` 内无车才回,否则留左道;`max_pass_s` 超时强制回;
+  回完冷却 `cooldown_s`。
+- **安全**:一旦开始变道就完成变道;`overtake_why` 记录未触发原因;适用于右行高速。
+
+**车道数数据**:`map_lanes_meta.json` 当前是从 `map_lanes.json` 偏移反推生成的(偏保守);
+重新跑 `make_map_lanes.py` 会从 roadLooks 写出精确车道数并覆盖它。
+
+### 新增配置段
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `trailer.enabled` | true | 自动挂车处理总开关 |
+| `trailer.a_lat_scale` / `cap_scale` | 0.65 / 1.0 | 带挂车横向 g 缩放 / 最高车速缩放 |
+| `trailer.follow_gap_add_m` | 6.0 | 带挂车跟车最小间距加量 |
+| `trailer.max_hitch_deg` | 60.0 | 折角告警阈值(°) |
+| `trailer.path_check` | true | 运动学挂车路径检查(弯道越界→向外让线) |
+| `trailer.length_m` / `front_overhang_m` / `rear_overhang_m` | 13.6 / 1.6 / 2.5 | 挂车总长与前后悬(轴距=总长-前后悬) |
+| `trailer.hitch_behind_m` / `body_half_width_m` / `lane_half_m` | 3.2 / 1.25 / 2.25 | 鞍座距牵引车尾、车厢半宽、车道半宽 |
+| `trailer.path_horizon_m` / `path_step_m` | 60 / 1.0 | 前推距离与采样步长 |
+| `trailer.path_gain` / `path_shift_max_m` / `path_max_slope` | 0.8 / 1.5 / 0.03 | 让线增益 / 最大让线 / 让线变化率限幅 |
+| `overtake.enabled` | **false** | 高速超车开关 |
+| `overtake.lane_width_m` / `lane_change_len_m` | 4.5 / 60 | 车道宽 / 变道过渡长度 |
+| `overtake.min_lanes` / `min_speed_mps` | 2 / 18 | 最少车道数 / 高速速度门槛(m/s,约 65km/h) |
+| `overtake.trigger_gap_m` / `trigger_speed_diff_mps` | 35 / 2.0 | 触发距离 / 前车至少慢多少 |
+| `overtake.clear_behind_m` / `clear_ahead_m` / `fast_back_m` | 25 / 45 / 60 | 目标车道净距窗口 / 后方快车探测 |
+| `overtake.speed_boost_mps` / `max_pass_s` / `cooldown_s` | 2.5 / 30 / 8 | 加速量 / 最长超车时间 / 回位冷却 |
+
+---
+
 ## 想改算法从哪下手
 
 | 想改什么 | 改哪 |
@@ -683,7 +748,7 @@ nominal 控制序列随机游走到饱和,再也出不来。改成**按排名给
 | 桌面界面布局 | `gui.py` |
 | 参数 | `config.json`,或在网页界面里直接改 |
 
-改完**先跑 `python selftest.py`**(182 项,覆盖坐标系约定、左右弯符号、曲率、红绿灯、跟车(**含挂车几何**)、融合、
+改完**先跑 `python selftest.py`**(232 项,覆盖坐标系约定、左右弯符号、曲率、红绿灯、跟车(**含挂车几何**)、融合、
 异常刹停、参数校验、线程故障兜底、玩家接管、**MPPI 闭环仿真与饱和回归**、**录制回放往返**,
 异常工况,以及运行时的只读/启停/归零/热重载行为),再跑 `python gui.py --smoke` 验证桌面界面能构建、
 `python webui.py --demo --no-browser` 打开网页确认渲染正常。

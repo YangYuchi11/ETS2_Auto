@@ -112,6 +112,39 @@ PARAM_LIMITS = {
     "follow.ego_front_m": (0.0, 10.0),
     "takeover.input_steer_threshold": (0.01, 1.0),
     "takeover.input_pedal_threshold": (0.01, 1.0),
+    "trailer.a_lat_scale": (0.2, 1.5),
+    "trailer.cap_scale": (0.2, 1.5),
+    "trailer.follow_gap_add_m": (0.0, 60.0),
+    "trailer.max_hitch_deg": (10.0, 170.0),
+    "trailer.path_horizon_m": (10.0, 200.0),
+    "trailer.path_step_m": (0.25, 5.0),
+    "trailer.length_m": (4.0, 30.0),
+    "trailer.front_overhang_m": (0.0, 5.0),
+    "trailer.rear_overhang_m": (0.0, 8.0),
+    "trailer.hitch_behind_m": (0.0, 10.0),
+    "trailer.body_half_width_m": (0.8, 2.0),
+    "trailer.lane_half_m": (1.2, 5.0),
+    "trailer.path_gain": (0.0, 1.5),
+    "trailer.path_shift_max_m": (0.0, 4.0),
+    "trailer.path_max_slope": (0.005, 0.3),
+    "overtake.lane_width_m": (2.5, 6.0),
+    "overtake.min_lanes": (1.0, 6.0),
+    "overtake.min_speed_mps": (3.0, 40.0),
+    "overtake.trigger_gap_m": (8.0, 150.0),
+    "overtake.trigger_speed_diff_mps": (0.1, 15.0),
+    "overtake.clear_behind_m": (5.0, 100.0),
+    "overtake.clear_ahead_m": (10.0, 200.0),
+    "overtake.fast_back_m": (5.0, 200.0),
+    "overtake.closing_mps": (0.5, 20.0),
+    "overtake.clear_half_width_m": (1.0, 4.0),
+    "overtake.lane_change_len_m": (15.0, 300.0),
+    "overtake.return_ahead_m": (5.0, 120.0),
+    "overtake.speed_boost_mps": (0.0, 10.0),
+    "overtake.max_pass_s": (5.0, 180.0),
+    "overtake.cooldown_s": (0.0, 120.0),
+    "overtake.sharp_block_m": (10.0, 500.0),
+    "overtake.check_ahead_m": (20.0, 500.0),
+    "overtake.own_trailer_extra_m": (0.0, 40.0),
     "mppi.samples": (8.0, 512.0),
     "mppi.horizon": (4.0, 60.0),
     "mppi.dt_s": (0.05, 0.5),
@@ -191,11 +224,17 @@ class TruckTel:
         return self.get("/api/rest/input/list")
 
     def state(self):
-        """truck.* 全量 + frame.paused(后者不在 truck 前缀下,单独取)。"""
+        """truck.* 全量 + frame.paused(后者不在 truck 前缀下,单独取)
+        + 本车挂车信息 trailer.#.connected / trailer.#.world.placement(只留这两个字段,别的不拉)。"""
         s = self.get("/api/rest/flat/truck")
         if s is None:
             return None
         s["frame.paused"] = self.get("/api/rest/single/frame/paused")
+        tr = self.get("/api/rest/flat/trailer")
+        if isinstance(tr, dict):
+            for k, v in tr.items():
+                if k.endswith(".connected") or k.endswith(".world.placement"):
+                    s[k] = v
         return s
 
     def set_axis(self, name, value):
@@ -531,6 +570,131 @@ def load_lanes(path):
         except (ValueError, IndexError, TypeError):
             continue
     return out
+
+
+def lane_counts_from_offsets(lanes, width=4.5):
+    """没有 map_lanes_meta.json 时的兜底:从车道偏移反推每方向车道数。
+
+    -> {(a,b): (nr, nl)}。nr=沿 a→b 方向的车道数,nl=沿 b→a 方向。
+    依据 map_lanes 的生成公式 fwd = off + (nr-0.5)*W(off=道路 offset/2,0~3m),
+    枚举 nr 使 off 落在合理区间,再要求 rev 也能用同一 off 与整数 nl 解释;
+    找不到合理组合(例如反向 offset 的少数路)返回 (1,1) 保守处理。"""
+    out = {}
+    for k, (fwd, rev) in lanes.items():
+        best = None
+        for nr in range(0, 9):
+            o = fwd - (nr - 0.5) * width
+            if o < -0.05 or o > 3.3:
+                continue
+            nl = int(round((rev - o) / width + 0.5))
+            if nl < 0:
+                nl = 0
+            res = abs(rev - (o + (nl - 0.5) * width))
+            score = res + 0.01 * nr + max(0.0, -o)
+            if best is None or score < best[0]:
+                best = (score, nr, nl)
+        out[k] = (best[1], best[2]) if best else (1, 1)
+    return out
+
+
+def load_lane_counts(meta_path, lanes):
+    """车道数表:优先读 make_map_lanes.py 写的 map_lanes_meta.json(精确),
+    没有就从 map_lanes 偏移推断。"""
+    if meta_path and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+            out = {}
+            for k, v in data.items():
+                a, b = k.split("_")
+                out[(int(a), int(b))] = (int(v[0]), int(v[1]))
+            if out:
+                return out
+        except (OSError, ValueError, IndexError, TypeError):
+            pass
+    return lane_counts_from_offsets(lanes or {})
+
+
+def lanes_ahead(route, table, counts, x, z, need_m):
+    """当前所在路段及前方 need_m 米内,本方向最少有几条车道。
+    -> {"lanes_now": int, "lanes_min": int, "ahead_m": float}
+    没 counts / 定位不到 / 路段无车道数据 -> lanes_now=0(不允许超车)。"""
+    import math
+    empty = {"lanes_now": 0, "lanes_min": 0, "ahead_m": 0.0}
+    if not counts or not route:
+        return empty
+    nodes = [(uid, table[uid][0], table[uid][2]) for uid, _d, _t in route if uid in table]
+    if len(nodes) < 2:
+        return empty
+    best = None
+    for k in range(len(nodes) - 1):
+        ax, az = nodes[k][1], nodes[k][2]
+        bx, bz = nodes[k + 1][1], nodes[k + 1][2]
+        dx, dz = bx - ax, bz - az
+        L2 = dx * dx + dz * dz
+        if L2 < 1e-9:
+            continue
+        t = max(0.0, min(1.0, ((x - ax) * dx + (z - az) * dz) / L2))
+        d = math.hypot(x - (ax + t * dx), z - (az + t * dz))
+        if best is None or d < best[0]:
+            best = (d, k, t)
+    if best is None:
+        return empty
+    _d, k, t = best
+
+    def count_at(i):
+        a, b = nodes[i][0], nodes[i + 1][0]
+        c = counts.get((a, b))
+        if c is not None:
+            return c[0]
+        c = counts.get((b, a))
+        if c is not None:
+            return c[1]
+        return None
+
+    c0 = count_at(k)
+    if c0 is None:
+        return empty
+    ahead = math.hypot(nodes[k + 1][1] - nodes[k][1], nodes[k + 1][2] - nodes[k][2]) * (1.0 - t)
+    lanes_min = c0
+    i = k + 1
+    while ahead < need_m and i + 1 < len(nodes):
+        c = count_at(i)
+        lanes_min = min(lanes_min, 0 if c is None else c)
+        ahead += math.hypot(nodes[i + 1][1] - nodes[i][1], nodes[i + 1][2] - nodes[i][2])
+        i += 1
+    return {"lanes_now": c0, "lanes_min": lanes_min, "ahead_m": ahead}
+
+
+def own_trailers(state):
+    """从 TruckTel 扁平状态里取已连接的本车挂车 -> [{'index','x','z','heading'}]。
+
+    TruckTel 键:trailer.<0-9>.connected(bool)、trailer.<0-9>.world.placement
+    ([x,y,z,heading,pitch,roll])。没挂车时返回 []。"""
+    out = []
+    if not state:
+        return out
+    for k, v in state.items():
+        if not (k.startswith("trailer.") and k.endswith(".connected")):
+            continue
+        if v is not True:
+            continue
+        idx = k.split(".")[1]
+        p = state.get("trailer.%s.world.placement" % idx)
+        if isinstance(p, (list, tuple)) and len(p) >= 4:
+            out.append({"index": idx, "x": float(p[0]), "z": float(p[2]),
+                        "heading": float(p[3])})
+    out.sort(key=lambda r: int(r["index"]) if str(r["index"]).isdigit() else 99)
+    return out
+
+
+def hitch_angle_deg(truck_heading, trailers):
+    """牵引车航向与第一节挂车航向的夹角(带符号,度;绝对值为折角)。
+    无挂车返回 None。"""
+    if not trailers:
+        return None
+    dh = (trailers[0]["heading"] - truck_heading + 0.5) % 1.0 - 0.5
+    return dh * 360.0
 
 
 def load_turns(path):

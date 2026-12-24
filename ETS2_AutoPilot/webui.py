@@ -42,6 +42,14 @@ PARAM_META = [
     ("红灯视距", "traffic_light.horizon_m", 1, "m", "红绿灯"),
     ("红灯横向走廊", "traffic_light.lateral_m", 1, "m", "红绿灯"),
     ("停车线余量", "traffic_light.stop_margin_m", 1, "m", "红绿灯"),
+    ("挂车横向g缩放", "trailer.a_lat_scale", 1, "倍", "挂车/超车"),
+    ("挂车最高速缩放", "trailer.cap_scale", 1, "倍", "挂车/超车"),
+    ("挂车附加间距", "trailer.follow_gap_add_m", 1, "m", "挂车/超车"),
+    ("挂车折角告警", "trailer.max_hitch_deg", 1, "°", "挂车/超车"),
+    ("超车触发距离", "overtake.trigger_gap_m", 1, "m", "挂车/超车"),
+    ("超车速度门槛", "overtake.min_speed_mps", 3.6, "km/h", "挂车/超车"),
+    ("超车变道长度", "overtake.lane_change_len_m", 1, "m", "挂车/超车"),
+    ("超车后侧净距", "overtake.clear_behind_m", 1, "m", "挂车/超车"),
 ]
 ALLOWED = {p for _n, p, _m, _u, _g in PARAM_META}
 
@@ -468,7 +476,7 @@ let META = [], lastLog = 0, alive = true;
 const PILL = {link:['TruckTel','plug-connected'],route:['路线','route'],
               sems:['红绿灯','traffic-lights'],traffic:['车流','truck'],map:['地图','map-2']};
 const GICON = {'速度':'gauge','循迹':'route','转向':'steering-wheel',
-               '跟车':'truck','红绿灯':'traffic-lights'};
+               '跟车':'truck','红绿灯':'traffic-lights','挂车/超车':'truck-delivery'};
 const VMAX = 100;                       // 表盘满量程 km/h
 const svg = (n,cls) => `<svg class="ic ${cls||''}"><use href="#i-${n}"/></svg>`;
 const clamp01 = v => Math.max(0, Math.min(1, v));
@@ -521,6 +529,11 @@ function rows(s){
     ['truck','前车间距', f(s.lead_gap_m,' m')],
     ['road','路线点/灯/车', (s.route_pts??0)+' / '+(s.n_sem??0)+' / '+(s.n_veh??0)],
     ['map-2','地图节点', s.map_nodes??0],
+    ['truck-delivery','挂车 / 折角',
+     s.trailer ? ('带挂车' + (s.hitch_deg!=null ? ' ' + (+s.hitch_deg).toFixed(0) + '°' : '')
+                 + (s.trailer_shift_m > 0.05 ? ' · 让线' + (+s.trailer_shift_m).toFixed(1) + 'm'
+                    : (Math.abs(s.trailer_cut_m||0) > 0.15 ? ' · 越界' + (+s.trailer_cut_m).toFixed(1) + 'm' : ''))) : '无'],
+    ['road','超车', (s.overtake || '') + (s.overtake_why ? ' · ' + s.overtake_why : '')],
   ];
   $('#rows').innerHTML = data.map(([ic,k,v]) =>
     `<div class="k">${svg(ic)}${k}</div><div class="v">${v}</div>`).join('');
@@ -627,6 +640,13 @@ function draw(view){
   (view.vehs||[]).forEach(([lon,lat,len])=>{
     const [a,b] = P(lon,lat);
     drawTruck(x, a, b, Math.max(2.5*S,10), Math.max(len*S,12), false);
+  });
+  // 本车挂车(若有):画在车后,中心在 (lon,lat),朝向差 dheading(度)
+  (view.own_trailers||[]).forEach(([lon,lat,dh])=>{
+    const [a,b] = P(lon,lat);
+    x.save(); x.translate(a, b); x.rotate(-(dh||0)*Math.PI*2);
+    drawTruck(x, 0, 0, Math.max(2.5*S,10), Math.max(12*S,36), false);
+    x.restore();
   });
   (view.sems||[]).forEach(([lon,lat,typ,st])=>{
     const [a,b] = P(lon,lat);

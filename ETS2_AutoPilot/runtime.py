@@ -92,6 +92,7 @@ def build(cfg, dry=False, map_path=None):
         return None, "input.steering_backend 只能是 trucktel 或 ets2la_plugin:%r" % (backend,)
     lanes = None
     adj = None
+    lane_counts = None
     lf = (cfg.get("map") or {}).get("lanes_file", "map_lanes.json")
     lpath = lf if os.path.isabs(lf) else os.path.join(os.path.dirname(os.path.abspath(__file__)), lf)
     if os.path.isfile(lpath):
@@ -101,6 +102,13 @@ def build(cfg, dry=False, map_path=None):
         except (OSError, ValueError):
             lanes = None
             adj = None
+    if lanes is not None:
+        mf = (cfg.get("map") or {}).get("lanes_meta_file", "map_lanes_meta.json")
+        mpath = mf if os.path.isabs(mf) else os.path.join(os.path.dirname(os.path.abspath(__file__)), mf)
+        try:
+            lane_counts = io.load_lane_counts(mpath, lanes)
+        except (OSError, ValueError):
+            lane_counts = None
     turns = None
     tf = (cfg.get("map") or {}).get("turns_file", "map_turns.json")
     tpath = tf if os.path.isabs(tf) else os.path.join(os.path.dirname(os.path.abspath(__file__)), tf)
@@ -127,12 +135,12 @@ def build(cfg, dry=False, map_path=None):
         except Exception:
             pass
     return Runner(cfg, tt, readers, table, dry=dry, pin=pin, lanes=lanes, adj=adj,
-                  turns=turns, curves=curves), None
+                  turns=turns, curves=curves, lane_counts=lane_counts), None
 
 
 class Runner:
     def __init__(self, cfg, tt, readers, table, dry=False, pin=None, lanes=None, adj=None,
-                 turns=None, curves=None):
+                 turns=None, curves=None, lane_counts=None):
         self._cfg = cfg
         self._tt = tt
         self._rd = readers
@@ -143,6 +151,8 @@ class Runner:
         self._adj = adj            # node -> [(neighbor, off_node→nb, off_nb→node)]
         self._turns = turns        # {(uidA,uidB): [(x,z),...]} 路口真实导向线;None=直线弦
         self._curves = curves      # {(uidA,uidB): [(x,z),...]} 弯曲道路中心线样条
+        self._lane_counts = lane_counts   # {(uidA,uidB): (nr,nl)} 超车用
+        self._overtake = control.Overtake()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._enabled = bool(dry)
@@ -153,7 +163,10 @@ class Runner:
                       "off_m": None, "remaining_m": None, "lead_gap_m": None,
                       "route_pts": 0, "n_sem": 0, "n_veh": 0,
                       "map_nodes": len(table), "view": None, "alive": False,
-                      "ets2la_conflict": False, "link_ok": False}
+                      "ets2la_conflict": False, "link_ok": False,
+                      "trailer": False, "hitch_deg": None,
+                      "trailer_cut_m": 0.0, "trailer_shift_m": 0.0,
+                      "overtake": "", "overtake_why": ""}
         self.logs = collections.deque(maxlen=400)
         self._last = {"steering": None, "aforward": None, "abackward": None}
         self._next_ping = 0.0
@@ -196,6 +209,7 @@ class Runner:
             self._neutral()
         if self._mppi is not None:
             self._mppi.reset()          # 重新启用时不要沿用上一次的控制序列
+        self._overtake.reset()
         self.log("控制 %s" % ("开启" if on else "关闭"))
 
     def toggle(self):
@@ -295,9 +309,14 @@ class Runner:
         for t in vehs:
             for part in [t] + list(t.get("trailers") or ()):
                 lon, lat = io.to_ego(x, z, h, part["x"], part["z"])
-                if -10.0 <= lon <= 120.0:
+                if -30.0 <= lon <= 120.0 and abs(lat) <= 30.0:
                     vl.append((lon, lat, part["len"]))
-        return {"route": route, "sems": sl, "vehs": vl,
+        # 本车挂车(若有):给俯视图画在后面,长度 TruckTel 不给,用占位长度由前端画
+        own = []
+        for tr in io.own_trailers(state):
+            lon, lat = io.to_ego(x, z, h, tr["x"], tr["z"])
+            own.append((lon, lat, (tr["heading"] - h + 0.5) % 1.0 - 0.5))
+        return {"route": route, "sems": sl, "vehs": vl, "own_trailers": own,
                 "lane_half": self._cfg["follow"]["lane_half_width_m"],
                 "horizon": self._cfg["follow"]["horizon_m"]}
 
@@ -363,7 +382,8 @@ class Runner:
             state = self._tt.state()
             place0 = state.get("truck.world.placement") if state else None
             ego = (place0[0], place0[2], place0[3]) if place0 and len(place0) >= 4 else None
-            pts = io.route_points(self._rd.route(), self._table, lanes=self._lanes,
+            route_raw = self._rd.route()
+            pts = io.route_points(route_raw, self._table, lanes=self._lanes,
                                   fallback_offset=cfg["route"].get("lane_offset_m", 0.0),
                                   adj=self._adj, ego=ego, turns=self._turns,
                                   curves=self._curves)
@@ -411,7 +431,19 @@ class Runner:
                     time.sleep(period)
                     continue
 
-            r = control.plan(state, pts, sems, vehs, cfg, mppi=self._mppi)
+            oc = cfg.get("overtake") or {}
+            lanes_info = None
+            if oc.get("enabled") and ego is not None and self._lane_counts:
+                lanes_info = io.lanes_ahead(route_raw, self._table, self._lane_counts,
+                                            ego[0], ego[1],
+                                            float(oc.get("check_ahead_m", 120.0)))
+            now_t = time.perf_counter()
+            dt_tick = now_t - getattr(self, "_last_tick", now_t)
+            if dt_tick <= 0.0 or dt_tick > 1.0:
+                dt_tick = period
+            self._last_tick = now_t
+            r = control.plan(state, pts, sems, vehs, cfg, mppi=self._mppi,
+                             overtake=self._overtake, lanes=lanes_info, dt=dt_tick)
             # 空挡(N)时油门只会空转:如果能正常行驶却挂在空挡,脉冲按一下 geardrive
             # (需 TruckTel config.yaml 声明 input.binary.geardrive 并重启游戏;没声明就安全忽略)
             if (not r.get("failsafe") and r.get("v_target", 0.0) > 0.5
@@ -456,6 +488,12 @@ class Runner:
                     "route_pts": len(pts), "n_sem": len(sems), "n_veh": len(vehs),
                     "ets2la_conflict": conflict,
                     "mppi_ms": (self._mppi.last_ms if self._mppi is not None else 0.0),
+                    "trailer": bool(r.get("trailer")),
+                    "hitch_deg": r.get("hitch_deg"),
+                    "trailer_cut_m": r.get("trailer_cut_m", 0.0),
+                    "trailer_shift_m": r.get("trailer_shift_m", 0.0),
+                    "overtake": r.get("overtake") or "",
+                    "overtake_why": r.get("overtake_why") or "",
                     "view": self._view(state, view_pts, sems, vehs),
                 })
             time.sleep(max(0.0, period - (time.perf_counter() - t0)))
