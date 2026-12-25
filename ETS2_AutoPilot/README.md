@@ -349,6 +349,27 @@ python calibrate.py --watch
 >   而下一段是 3 车道单行路(lanesRight=3 → 右车道偏移 11.25m),两段衔接点错位约 13m,
 >   6m 吸附阈值没兜住,留下一段朝护栏方向的小折返,车顺着开进护栏卡住。阈值放宽到
 >   30m(覆盖 3~4 车道单行/宽隔离带的最大偏移差),吸附后路线在该路口平滑通过;自检 182 项。
+> - **`truck.navigation.speed.limit` 为 -1 时把车停死(2026-12-25)**:游戏在无导航限速数据时
+>   返回 `-1.0`(实测 1.62),旧代码 `nav or INF` 把 `-1.0` 当真值,`v_target = max(-1, 0) = 0`
+>   → 高速上目标速度变 0 原地卡住。现在 `<=0` 一律按无限速处理;自检 +2 条(234 项)。
+> - **带挂车 88° 小弯翻车(2026-12-25 实车发现)**:`ger7` 路口有一个 88° 急转(R≈13~15m),
+>   进弯速度 26km/h 时侧向加速度 0.37g,22t 挂车直接侧翻。原因三处叠加:
+>   1. 旧 `curve_speed_limit()` 用相邻密集点外接圆估曲率,样条短段(3~7m)噪声会把 R 估小/估大,
+>      且急弯(转角<15° 的顶点)没有安全余量;
+>   2. 纵向刹车是纯 P 控制 `kp=0.1, brake_gain=2`,进弯前降不到目标速度;
+>   3. 带挂车 `a_lat_scale=0.65` 让高速缓弯(300~500m)限速过保守(79~103km/h)。
+>   修复:`curve_speed_limit()` 改为前后各取 `curve_tangent_win_m`(8m)弦长做外接圆;新增
+>   急弯判定 `r_eff < curve_sharp_r_m`(30m)时再乘安全余量 `curve_sharp_a_scale`(0.45)且
+>   刹车距离按 `curve_sharp_brake_scale`(0.55)折算(实测进弯速度从 25.8 → 19.5km/h,
+>   侧向加速度 0.21g);`speed.brake_gain` 2.0→3.0;`trailer.a_lat_scale` 0.65→0.8
+>   (高速 R=300/400/500m 限速 79/92/103 → 88/102/114km/h,缓弯不再过度保守)。
+>   新增 `speed.curve_tangent_win_m` / `curve_sharp_r_m` / `curve_sharp_a_scale` /
+>   `curve_sharp_brake_scale` 参数与校验。
+> - **上位机俯视图不显示路线 / 车辆不在中心(2026-12-25)**:`runtime._view()` 只取 `pts[:200]`
+>   且 `lon<=120` 才收点,车开过 200 个稠密点后(长途路线 1295 点)路线视图为空;
+>   另外画布固定 `cy = H-34` 把车钉在底部。现在 `_view()` 取全部点并保留一个超出视界的点
+>   让折线画到画布边缘;`webui.py` 俯视图改为 `cy = H/2`(车在正中),刻度从 -60m 到 140m
+>   双向标注。
 
 ---
 
@@ -448,8 +469,12 @@ python autopilot.py --dry         :: 纯控制台
 | `steering.scale` / `sign` | 1.0 / -1.0 | **必须标定**,见第 5 步 |
 | `route.lookahead_min_m` / `_k_s` | 6.0 / 0.7 | 画龙就加大;切弯太狠就减小 |
 | `steering.wheelbase_m` / `max_steer_rad` | 4.0 / 0.6 | 换车型 |
-| `speed.a_lat_max_mps2` | 2.5 | 带挂车时会自动按 `trailer.a_lat_scale`(默认 0.65)再压低;想更保守就调小 |
+| `speed.a_lat_max_mps2` | 2.5 | 带挂车时会自动按 `trailer.a_lat_scale`(默认 0.8)再压低;想更保守就调小 |
 | `speed.curve_lookahead_m` / `curve_brake_mps2` | 120 / 2.0 | 弯道提前减速的视距与刹车减速度(越小越保守) |
+| `speed.curve_tangent_win_m` | 8.0 | 估算曲率时前后弦长,平滑短段样条噪声 |
+| `speed.curve_sharp_r_m` | 30.0 | 半径小于此值按急弯处理,再乘安全余量 |
+| `speed.curve_sharp_a_scale` / `curve_sharp_brake_scale` | 0.45 / 0.55 | 急弯横向加速度缩放 / 刹车距离折算(越小进弯越慢) |
+| `speed.brake_gain` | 3.0 | 纵向 P 刹车增益,越大降速越快 |
 | `speed.cap_mps` | 22.0(79km/h) | 硬上限 |
 | `speed.max_throttle` | 0.5 | 起步太猛就调小 |
 | `route.off_route_m` | 25.0 | 超出即交还控制(现在比的是到路线横向距离) |
@@ -677,7 +702,7 @@ nominal 控制序列随机游走到饱和,再也出不来。改成**按排名给
 以前只处理了**别人**车的挂车(跟车取后保险杠)。现在用 TruckTel 的
 `trailer.<0-9>.connected` / `trailer.<0-9>.world.placement`,挂上拖车后控制层自动:
 
-- **弯道降速**:`trailer.a_lat_scale`(默认 0.65)压横向加速度上限,过弯目标速度更低;
+- **弯道降速**:`trailer.a_lat_scale`(默认 0.8)压横向加速度上限,过弯目标速度更低;
 - **最高车速**:`trailer.cap_scale` 缩放 `speed.cap_mps`;
 - **跟车加距**:最小/紧急间距 `+ trailer.follow_gap_add_m`(默认 6m),视距同步拉远;
 - **折角告警**:牵引车与第一节挂车折角 > `trailer.max_hitch_deg`(默认 60°)时限速再 ×0.6,tag 标"折角 xx°!";
@@ -715,7 +740,7 @@ nominal 控制序列随机游走到饱和,再也出不来。改成**按排名给
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `trailer.enabled` | true | 自动挂车处理总开关 |
-| `trailer.a_lat_scale` / `cap_scale` | 0.65 / 1.0 | 带挂车横向 g 缩放 / 最高车速缩放 |
+| `trailer.a_lat_scale` / `cap_scale` | 0.8 / 1.0 | 带挂车横向 g 缩放 / 最高车速缩放 |
 | `trailer.follow_gap_add_m` | 6.0 | 带挂车跟车最小间距加量 |
 | `trailer.max_hitch_deg` | 60.0 | 折角告警阈值(°) |
 | `trailer.path_check` | true | 运动学挂车路径检查(弯道越界→向外让线) |

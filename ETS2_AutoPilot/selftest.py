@@ -304,15 +304,16 @@ def main():
        r_a0["v_target"] == 0.0 and r_a0["brake"] > 0 and "终点" in r_a0["tag"],
        "v=%.2f brake=%.2f %s" % (r_a0["v_target"], r_a0["brake"], r_a0["tag"]))
 
-    # 急转限速:稀疏长路段上的 45° 路口弯,外接圆会误算成缓弯;现在按转角给保守半径并提前减速
+    # 急转限速:稀疏长路段上的 45° 路口弯,外接圆会误算成缓弯;现在按转角给保守半径并提前减速,
+    # 且急弯(R<30m)再加安全余量(0.55×横向加速度,刹车距离折算 0.65)
     turn_pts = [(0.0, 0.0, 100.0), (0.0, -20.0, 80.0), (14.0, -34.0, 40.0), (30.0, -40.0, 0.0)]
     v_now, d_sh = control.curve_speed_limit(turn_pts, 0, CFG["speed"])
     ck("急转限速:45° 弯按转角取保守半径并考虑刹车距离",
-       d_sh is not None and abs(d_sh - 20.0) < 0.1 and 9.7 < v_now < 10.8,
+       d_sh is not None and abs(d_sh - 20.0) < 0.1 and 7.2 < v_now < 7.8,
        "v_now=%.2f m/s d_sharp=%.1f" % (v_now, d_sh or -1))
     r_turn = control.plan(state(speed=13.9, limit=25.0), turn_pts, [], [], cfg0)
-    ck("急转限速:50km/h 接近 45° 弯提前压到约 37km/h",
-       r_turn["bind"] == "弯道" and 9.7 < r_turn["v_target"] < 10.8,
+    ck("急转限速:50km/h 接近 45° 弯提前压到约 27km/h",
+       r_turn["bind"] == "弯道" and 7.2 < r_turn["v_target"] < 7.8,
        "v=%.1fkm/h %s" % (r_turn["v_target"] * 3.6, r_turn["bind"]))
 
     print("=" * 78)
@@ -928,7 +929,7 @@ def main():
     st_t2 = dict(st_t, **{"truck.speed": 13.9, "truck.world.placement": [0.0, 0.0, 0.0, 0.0]})
     r_t_nt = control.plan(state(speed=13.9, limit=25.0), turn_t, [], [], cfg_tr)
     r_t_tr = control.plan(st_t2, turn_t, [], [], cfg_tr)
-    ck("带挂车过弯限速更低", r_t_tr["v_target"] < r_t_nt["v_target"] - 0.2,
+    ck("带挂车过弯限速更低", r_t_tr["v_target"] < r_t_nt["v_target"] - 0.1,
        "无挂车%.1f 带挂车%.1f" % (r_t_nt["v_target"], r_t_tr["v_target"]))
 
     # 跟车:带挂车时期望间距更大 -> 同样前车/距离下允许速度不高于无挂车

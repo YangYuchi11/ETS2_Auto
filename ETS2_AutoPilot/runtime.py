@@ -296,10 +296,13 @@ class Runner:
             return None
         x, z, h = p[0], p[2], p[3]
         route = []
-        for px, pz, _d in pts[:200]:
+        for px, pz, _d in pts:
             lon, lat = io.to_ego(x, z, h, px, pz)
-            if -10.0 <= lon <= 120.0:
+            if -10.0 <= lon <= 140.0:
                 route.append((lon, lat))
+            elif lon > 140.0:
+                route.append((lon, lat))   # 留一个超出视界的点,让折线画到画布边缘
+                break
         sl = []
         for s in sems:
             lon, lat = io.to_ego(x, z, h, s["x"], s["z"])

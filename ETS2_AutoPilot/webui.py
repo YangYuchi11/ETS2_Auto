@@ -600,7 +600,7 @@ function draw(view){
   cv.width = W*dpr; cv.height = H*dpr;
   const x = cv.getContext('2d'); x.setTransform(dpr,0,0,dpr,0,0);
   x.clearRect(0,0,W,H);
-  const S = Math.max(2.2, Math.min(H/135, 14)), cx = W/2, cy = H-34;
+  const S = Math.max(2.2, Math.min(H/135, 14)), cx = W/2, cy = H/2;
   const P = (lon,lat) => [cx+lat*S, cy-lon*S];
 
   const half = (view && view.lane_half) || 2.2;
@@ -614,15 +614,15 @@ function draw(view){
 
   const fs = Math.max(10, Math.round(S*1.7));
   x.strokeStyle = '#151d2e'; x.fillStyle = '#4a5674'; x.font = fs+'px Consolas'; x.lineWidth = 1;
-  for(let d=0; d<=140; d+=20){
-    const [,y] = P(d,0); if(y < 0) break;
+  for(let d=-60; d<=140; d+=20){
+    const [,y] = P(d,0); if(y < fs+2 || y > H-2) continue;
     x.beginPath(); x.moveTo(0,y); x.lineTo(W,y); x.stroke();
-    if(y > fs+2) x.fillText(d+'m', 6, y-4);
+    x.fillText((d>=0?'+':'')+d+'m', 6, y-4);
   }
 
   if(!view) return;
   const hz = view.horizon || 90, [,hy] = P(hz,0);
-  if(hy > fs){
+  if(hy > fs && hy < H){
     x.strokeStyle = 'rgba(255,176,32,.32)'; x.setLineDash([6,6]);
     x.beginPath(); x.moveTo(0,hy); x.lineTo(W,hy); x.stroke(); x.setLineDash([]);
     x.fillStyle = 'rgba(255,176,32,.75)';

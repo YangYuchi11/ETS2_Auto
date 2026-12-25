@@ -146,47 +146,73 @@ def max_curvature_ahead(pts, i, window_m):
 def curve_speed_limit(pts, i, S):
     """-> (v_now, d_sharp)。沿前方折点估算"现在允许的最高速度",并返回最近急转点距离。
 
-    - 平滑弯:相邻三点外接圆曲率 R_circ;
-    - 急转(转角≥15°):外接圆在稀疏长路段上会把半径算得过大(实测 33° 路口被算成
-      R≈100m → 允许 57km/h 不减速),再与保守半径 R_cap=max(8,600/θ°) 取较小者;
-    - 每个弯点允许速度 v_c 再按刹车距离反推当前允许速度 sqrt(v_c² + 2·a_brake·d),
-      提前减速到目标弯速。"""
+    - 平滑弯:取前后各至少 curve_tangent_win_m(默认 8m)的弦做三点外接圆曲率,
+      避免密集样条点间距不均(3~7m 小段 + 2~4° 噪声转角)把 R 估小、高速上莫名限速;
+    - 急转(转角≥15°):外接圆在稀疏长路段上会把半径算得过大,再与保守半径
+      R_cap=max(8, 450/θ°) 取较小者;
+    - 急弯/小半径(r_eff < curve_sharp_r_m, 默认 30m):再乘额外安全余量
+      a_lat × curve_sharp_a_scale(默认 0.55) 且刹车距离按 curve_sharp_brake_scale
+      (默认 0.65) 折算 —— 带 22t 挂车实测 88° 小弯(R≈13m)以 26km/h 进弯会侧翻,
+      而 18km/h 侧向加速度仅 1.8m/s² 安全;必须在进弯前就压到安全速度;
+    - 每个弯点允许速度 v_c 再按刹车距离反推当前允许速度 sqrt(v_c² + 2·a_brake·d)。"""
     a_lat = S["a_lat_max_mps2"]
     a_brk = S.get("curve_brake_mps2", 2.0)
     horizon = S.get("curve_lookahead_m", 120.0)
+    win = S.get("curve_tangent_win_m", 8.0)
+    sharp_r = S.get("curve_sharp_r_m", 30.0)
+    sharp_a = S.get("curve_sharp_a_scale", 0.45)
+    sharp_brk = S.get("curve_sharp_brake_scale", 0.55)
+    n = len(pts)
+    if n < i + 2:
+        return INF, None
+    # 累积弧长(相对 pts[i])
+    cum = [0.0] * (n - i)
+    for k in range(i + 1, n):
+        cum[k - i] = cum[k - i - 1] + math.hypot(pts[k][0] - pts[k - 1][0],
+                                                  pts[k][1] - pts[k - 1][1])
     best = INF
     d_sharp = None
-    acc = 0.0
-    prev = pts[i]
-    for j in range(i + 1, len(pts)):
-        cur = pts[j]
-        seg = math.hypot(cur[0] - prev[0], cur[1] - prev[1])
-        acc += seg
-        if j + 1 < len(pts):
-            nxt = pts[j + 1]
-            ax, az = cur[0] - prev[0], cur[1] - prev[1]
-            bx, bz = nxt[0] - cur[0], nxt[1] - cur[1]
-            la, lb = math.hypot(ax, az), math.hypot(bx, bz)
-            if la > 1e-6 and lb > 1e-6:
-                cosang = max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))
-                ang_deg = math.degrees(math.acos(cosang))
-                ca = math.hypot(nxt[0] - prev[0], nxt[1] - prev[1])
-                area2 = abs(ax * bz - az * bx)
-                r_circ = (la * lb * ca / (2.0 * area2)) if area2 > 1e-6 else INF
-                r_eff = r_circ
-                if ang_deg >= 15.0:
-                    r_cap = max(8.0, 450.0 / ang_deg)
-                    r_eff = min(r_eff, r_cap)
-                    if d_sharp is None or acc < d_sharp:
-                        d_sharp = acc
-                if r_eff < 1e5:
-                    v_c = math.sqrt(a_lat * r_eff)
-                    v_now = math.sqrt(v_c * v_c + 2.0 * a_brk * acc)
-                    if v_now < best:
-                        best = v_now
-        prev = cur
-        if acc > horizon:
+    for j in range(i + 1, n - 1):
+        acc = cum[j - i]
+        if acc > horizon + win:
             break
+        # 前后各取至少 win 米弦长的点,平滑短段噪声
+        pidx = j - 1
+        while pidx > i and (cum[j - i] - cum[pidx - i]) < win:
+            pidx -= 1
+        nidx = j + 1
+        while nidx < n - 1 and (cum[nidx - i] - cum[j - i]) < win:
+            nidx += 1
+        prev, cur, nxt = pts[pidx], pts[j], pts[nidx]
+        ax, az = cur[0] - prev[0], cur[1] - prev[1]
+        bx, bz = nxt[0] - cur[0], nxt[1] - cur[1]
+        la, lb = math.hypot(ax, az), math.hypot(bx, bz)
+        if la <= 1e-6 or lb <= 1e-6:
+            continue
+        cosang = max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))
+        ang_deg = math.degrees(math.acos(cosang))
+        ca = math.hypot(nxt[0] - prev[0], nxt[1] - prev[1])
+        area2 = abs(ax * bz - az * bx)
+        r_circ = (la * lb * ca / (2.0 * area2)) if area2 > 1e-6 else INF
+        r_eff = r_circ
+        is_sharp = False
+        if ang_deg >= 15.0:
+            r_cap = max(8.0, 450.0 / ang_deg)
+            r_eff = min(r_eff, r_cap)
+            is_sharp = True
+        if r_eff < sharp_r:
+            is_sharp = True
+        if is_sharp and (d_sharp is None or acc < d_sharp):
+            d_sharp = acc
+        if r_eff < 1e5:
+            if is_sharp:
+                v_c = math.sqrt(a_lat * sharp_a * r_eff)
+                v_now = math.sqrt(v_c * v_c + 2.0 * a_brk * sharp_brk * acc)
+            else:
+                v_c = math.sqrt(a_lat * r_eff)
+                v_now = math.sqrt(v_c * v_c + 2.0 * a_brk * acc)
+            if v_now < best:
+                best = v_now
     return best, d_sharp
 
 
