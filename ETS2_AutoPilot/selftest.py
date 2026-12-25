@@ -258,6 +258,15 @@ def main():
        r_perp["bind"] != "安全停车" or "朝向" not in r_perp["tag"], r_perp["tag"])
     r_okh = control.plan(state(h=0.02, speed=5.0), pts_straight(), [], [], cfg0)
     ck("小角度朝向偏差(<60°)仍可正常循迹", r_okh["bind"] != "安全停车", r_okh["tag"])
+    # 导航限速 -1/0 表示无数据:不能当成 0 限速把车停死
+    st_nolim = state(speed=10.0, limit=-1.0)
+    r_nolim = control.plan(st_nolim, pts_straight(), [], [], cfg0)
+    ck("导航限速 -1(无数据) 不把目标速度压成 0",
+       r_nolim["v_target"] > 1.0 and r_nolim["bind"] != "游戏限速",
+       "v=%.1f bind=%s" % (r_nolim["v_target"], r_nolim["bind"]))
+    st_lim0 = state(speed=10.0, limit=0.0)
+    r_lim0 = control.plan(st_lim0, pts_straight(), [], [], cfg0)
+    ck("导航限速 0(无数据) 不把目标速度压成 0", r_lim0["v_target"] > 1.0, "v=%.1f" % r_lim0["v_target"])
     # 节点衔接处有几米的小反向连接段时,朝向校验应看前方 6m 切线,不能误报方向反了
     stub = [(0.0, 0.0, 100.0), (2.0, -1.0, 99.0), (0.0, -10.0, 90.0),
             (0.0, -40.0, 60.0), (0.0, -70.0, 30.0)]

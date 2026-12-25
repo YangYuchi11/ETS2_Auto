@@ -867,7 +867,11 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
         # 基础路线在车体处的前方一点(投影点本身),其横向位置即 -e
         e_now = -to_ego(x, z, heading, projx, projz)[1]
     v_free = min(S_eff["cap_mps"], v_curve)
-    nav = state.get("truck.navigation.speed.limit", 0.0) or INF
+    # 游戏在无导航限速数据时返回 0 或 -1(实测 1.62 返回 -1.0);不能当成 0 m/s 限速,
+    # 否则 cands 取最小得到 v_target=0,车会一直停在原地不动。
+    nav = state.get("truck.navigation.speed.limit", 0.0)
+    if nav is None or nav <= 0.0:
+        nav = INF
     v_nav = nav + S["limit_offset_mps"] if nav != INF else INF
     v_free = min(v_free, v_nav)
     v_light, why_light = light_speed_limit(sems, x, z, heading, cfg["traffic_light"])

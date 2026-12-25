@@ -48,6 +48,50 @@ def main():
         looks = {r["token"]: r for r in json.load(f)}
     with open(roads_p, encoding="utf-8") as f:
         roads = json.load(f)
+    # 可选的完整 road_look 数据(含 laneOffsetsRight/Left 宽度与 roadOffset):
+    # parser 的 europe-roadLooks.json 没导出这些字段,而带电车/隔离带的道路
+    # (如 ger34 "ger r2 tram": laneOffsetsRight=[[-3.75,0],[-4.5,0],[-4.5,0]])
+    # 各车道宽度并不都是 4.5m,统一按 4.5 算会把最右车道多偏出 2~3m 压上人行道。
+    full_looks = {}
+    full_p = None
+    for a in sys.argv[1:]:
+        if a.startswith("--looks-full="):
+            full_p = a[len("--looks-full="):]
+    if full_p is None:
+        cand = os.path.join(HERE, "road_looks_full.json")
+        if os.path.isfile(cand):
+            full_p = cand
+    if full_p and os.path.isfile(full_p):
+        with open(full_p, encoding="utf-8") as f:
+            full_looks = json.load(f)
+
+    def lane_widths(offsets, count):
+        """从 laneOffsets 取每条车道的宽度(第一项绝对值;缺失回退 4.5m)。"""
+        ws = []
+        for i in range(count):
+            if offsets and i < len(offsets):
+                t = offsets[i]
+                w = abs(float(t[0])) if t and float(t[0]) != 0.0 else 0.0
+                if w <= 0.0 and len(t) > 1:
+                    w = abs(float(t[1]))
+                ws.append(w if w > 0.0 else LANE_WIDTH)
+            else:
+                ws.append(LANE_WIDTH)
+        return ws
+
+    def side_offset(count, offsets, fallback_off):
+        """本侧最右车道中心相对节点中线的偏移。
+        SCS 的 road_offset 是车行道中心到道路中线的距离(不是中线宽度的一半):
+        实测 look8(offset=1,L2R2) 车道中心在 ±3.25/±7.75,即 offset + (n-0.5)*4.5。
+        有 laneOffsets(如 ger34 电车路)时按各车道真实宽度累加;
+        其 road_offset 已包含在 laneOffsets 的起点里,不能再重复加。"""
+        if count <= 0:
+            return None
+        if offsets and len(offsets) >= count:
+            ws = lane_widths(offsets, count)
+            # 从中心线向外依次排车道:最右车道中心 = 前面所有车道宽度 + 自身宽度/2
+            return round(sum(ws[:-1]) + ws[-1] / 2.0, 3)
+        return round(fallback_off + (count - 0.5) * LANE_WIDTH, 3)
 
     table = {}
     meta = {}
@@ -63,11 +107,20 @@ def main():
         except ValueError:
             skipped += 1
             continue
-        off = float(lk.get("offset") or 0.0) / 2.0
+        off = float(lk.get("offset") or 0.0)
         nl = len(lk.get("lanesLeft") or [])
         nr = len(lk.get("lanesRight") or [])
-        fwd = round(off + (nr - 0.5) * LANE_WIDTH, 3)
-        rev = round(off + (nl - 0.5) * LANE_WIDTH, 3)
+        fl = full_looks.get(r.get("roadLookToken")) or {}
+        olr = fl.get("laneOffsetsRight") or []
+        oll = fl.get("laneOffsetsLeft") or []
+        # 左右车道数一致且 laneOffsets 成对给出时(如 ger34 电车+2 车道),
+        # 用真实车道宽度累加;否则沿用旧公式
+        fwd = side_offset(nr, olr, off)
+        rev = side_offset(nl, oll, off)
+        if fwd is None:
+            fwd = 0.0
+        if rev is None:
+            rev = 0.0
         key = "%d_%d" % (ua, ub)
         table[key] = [fwd, rev]
         meta[key] = [nr, nl]
