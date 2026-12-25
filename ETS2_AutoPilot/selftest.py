@@ -452,6 +452,17 @@ def main():
     ck("偏离路线 刹停而非全松",
        r["steer"] == 0.0 and r["throttle"] == 0.0 and r["brake"] >= CFG["speed"]["fail_brake"],
        "brake=%.2f %s" % (r["brake"], r["tag"]))
+    # 偏航且游戏导航剩余距离与缓存路线对不上 -> 提示疑似导航已改、路线缓存未刷新
+    st_stale = state(x=500.0)
+    st_stale["truck.navigation.distance"] = 1189.0
+    r_stale = control.plan(st_stale, pts_straight(40, dist0=30.0), [], [], CFG)
+    ck("偏航时提示疑似导航缓存未刷新",
+       "缓存" in (r_stale["tag"] or "") and r_stale["brake"] > 0.0, r_stale["tag"])
+    st_ok = state(x=500.0)
+    st_ok["truck.navigation.distance"] = 30.0
+    r_ok = control.plan(st_ok, pts_straight(40, dist0=30.0), [], [], CFG)
+    ck("偏航且导航剩余距离对得上 -> 只提示偏离",
+       "缓存" not in (r_ok["tag"] or "") and "偏离路线" in (r_ok["tag"] or ""), r_ok["tag"])
     r = control.plan(state(), [(0.0, 0.0, 0.0)], [], [], CFG)
     ck("路线点不足 刹停而非全松",
        r["throttle"] == 0.0 and r["brake"] > 0.0, "brake=%.2f" % r["brake"])

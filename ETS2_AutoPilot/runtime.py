@@ -166,7 +166,9 @@ class Runner:
                       "ets2la_conflict": False, "link_ok": False,
                       "trailer": False, "hitch_deg": None,
                       "trailer_cut_m": 0.0, "trailer_shift_m": 0.0,
-                      "overtake": "", "overtake_why": ""}
+                      "overtake": "", "overtake_why": "",
+                      "fuel_l": None, "fuel_cap_l": None, "fuel_range_km": None,
+                      "fuel_warning": False, "engine_on": None}
         self.logs = collections.deque(maxlen=400)
         self._last = {"steering": None, "aforward": None, "abackward": None}
         self._next_ping = 0.0
@@ -497,6 +499,11 @@ class Runner:
                     "trailer_shift_m": r.get("trailer_shift_m", 0.0),
                     "overtake": r.get("overtake") or "",
                     "overtake_why": r.get("overtake_why") or "",
+                    "fuel_l": state.get("truck.fuel.amount"),
+                    "fuel_cap_l": state.get("truck.fuel.capacity"),
+                    "fuel_range_km": state.get("truck.fuel.range"),
+                    "fuel_warning": bool(state.get("truck.fuel.warning")),
+                    "engine_on": state.get("truck.engine.enabled"),
                     "view": self._view(state, view_pts, sems, vehs),
                 })
             time.sleep(max(0.0, period - (time.perf_counter() - t0)))

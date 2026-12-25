@@ -527,6 +527,12 @@ function rows(s){
     ['route','偏离路线', f(s.off_m,' m')],
     ['flag-3','距终点', s.remaining_m==null?'—':Math.round(s.remaining_m)+' m'],
     ['truck','前车间距', f(s.lead_gap_m,' m')],
+    ['gas-station','燃油',
+     s.fuel_l==null ? '—'
+       : ((+s.fuel_l).toFixed(0) + (s.fuel_cap_l ? '/' + (+s.fuel_cap_l).toFixed(0) : '') + ' L'
+          + (s.fuel_range_km!=null ? ' · 续航' + Math.round(s.fuel_range_km) + 'km' : '')
+          + (s.engine_on===false ? ' · 发动机熄火!' : '')
+          + (s.fuel_warning ? ' · 低油量!' : ''))],
     ['road','路线点/灯/车', (s.route_pts??0)+' / '+(s.n_sem??0)+' / '+(s.n_veh??0)],
     ['map-2','地图节点', s.map_nodes??0],
     ['truck-delivery','挂车 / 折角',
@@ -708,6 +714,12 @@ function render(s){
   $('#bind').innerHTML = svg(ic) + '<span></span>';
   $('#bind').querySelector('span').textContent = s.bind || '无约束';
   $('#tag').textContent = s.tag || '';
+  // 燃油/熄火告警:燃油耗尽时控制层仍会显示"目标xxkm/h"但车不会动,必须显式提示
+  let warn = '';
+  if(s.engine_on===false) warn = '发动机熄火(燃油耗尽?),请加油或救援后重试';
+  else if(s.fuel_warning && s.fuel_l!=null && +s.fuel_l<=0) warn = '燃油耗尽,请加油';
+  else if(s.fuel_warning) warn = '低油量' + (s.fuel_range_km!=null ? ',续航约' + Math.round(s.fuel_range_km) + 'km' : '');
+  if(warn) setErr(warn);
   rows(s); draw(s.view);
 
   const on = !!s.enabled, t = $('#toggle');

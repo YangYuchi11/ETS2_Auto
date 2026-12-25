@@ -899,7 +899,19 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
     if oc_on and (at_end or remaining <= R.get("arrive_m", 60.0)):
         overtake.reset()
     if off > R["off_route_m"] and not (at_end and off <= R.get("arrive_m", 60.0)):
-        return failsafe(state, cfg, "偏离路线 %.1fm,安全停车" % off, off_m=off,
+        # 偏航时再看游戏导航剩余距离与缓存路线是否对得上:对不上多半是中途改了导航
+        # 但插件没刷新路线缓存(实测在园区改目标后出现,只提示"偏离路线"会误导成路线错)。
+        _tag = "偏离路线 %.1fm,安全停车" % off
+        _nd = state.get("truck.navigation.distance")
+        try:
+            _nd = float(_nd) if _nd is not None else None
+        except (TypeError, ValueError):
+            _nd = None
+        if _nd is not None and _nd >= 0.0 and abs(_nd - remaining) > R.get("stale_route_m", 80.0) \
+                and abs(_nd - remaining) > 0.30 * max(_nd, remaining, 1.0):
+            _tag = ("偏离路线 %.1fm(游戏导航剩余%.0fm,缓存路线%.0fm,疑似导航已改但路线缓存未刷新),安全停车"
+                    % (off, _nd, remaining))
+        return failsafe(state, cfg, _tag, off_m=off,
                         trailer=has_trailer, hitch_deg=hitch_deg)
     # 路线缓存过期检查:ETS2LA 插件只在"路线项数变化"时才重写 Local\ETS2LARoute。
     # 如果中途改了导航/任务但项数恰好相同(如都是 9 项),共享内存里还是旧路线,
