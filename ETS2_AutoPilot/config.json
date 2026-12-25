@@ -129,6 +129,7 @@
     "min_gap_m": 8.0,
     "kp_gap": 0.35,
     "emergency_gap_m": 4.0,
+    "a_brake_mps2": 2.5,
     "same_dir_dot": 0.5,
     "ego_front_m": 3.0
   },

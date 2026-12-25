@@ -314,12 +314,91 @@ def follow_speed_limit(traffic, x, z, heading, speed, cfg, lane_offset=0.0):
                 lead, lead_gap = t, gap   # 速度取所属车头,不是挂车
     if lead is None:
         return INF, None, None
+    return _follow_target(lead, lead_gap, speed, cfg)
 
+
+def _follow_target(lead, lead_gap, speed, cfg):
+    """由前车净间距算跟车限速:舒适跟车 + 刹车距离硬上限。
+
+    只按 kp_gap*(gap-desired) 线性跟车时,高速下"刚探到停着的车"仍允许远高于
+    能刹住的速度(实测 79km/h 在弯道出口才探到事故车流,间距 28m 仍给 45km/h,
+    最后紧急制动也没停住)。再加一条 v <= sqrt(2*a_brake*max(0,gap-emergency_gap))
+    的刹车距离上限,探到得越晚、限速降得越快。"""
     desired = max(cfg["min_gap_m"], cfg["time_headway_s"] * max(speed, 0.0))
     if lead_gap < cfg["emergency_gap_m"]:
         return 0.0, "前车过近 %.1fm 紧急制动" % lead_gap, lead_gap
     v = max(0.0, lead["speed"] + cfg["kp_gap"] * (lead_gap - desired))
-    return v, "跟车 间距%.1fm(期望%.1fm)" % (lead_gap, desired), lead_gap
+    a_brk = float(cfg.get("a_brake_mps2", 2.5))
+    d_stop = max(0.0, lead_gap - cfg["emergency_gap_m"])
+    v_lead = max(0.0, lead.get("speed", 0.0) or 0.0)
+    v_brk = math.sqrt(v_lead * v_lead + 2.0 * a_brk * d_stop)
+    why = "跟车 间距%.1fm(期望%.1fm)" % (lead_gap, desired)
+    if v_brk < v:
+        v = v_brk
+        why += " 制动距离"
+    return v, why, lead_gap
+
+
+def follow_speed_limit_route(traffic, pts, i, speed, cfg, lane_offset=0.0):
+    """沿参考路线投影的跟车探测 -> (限速 m/s 或 INF, 说明, 净间距 m 或 None)。
+
+    车体系矩形(lon/lat)在弯道/出口匝道上会把前方弯过去之后的车判成"旁车道",
+    要等车头几乎对准才突然发现,间距瞬间从无穷大跳到几十米。这里把每辆前车
+    (含挂车)投影到参考路线 pts[i:] 上,沿路线弧长算纵向距离、到路线横向距离
+    算车道归属;只要路线前方 horizon_m 内、在本车道走廊内且同向就计入。"""
+    if not cfg["enabled"]:
+        return INF, None, None
+    hz = cfg["horizon_m"]
+    n = len(pts)
+    sub = [(pts[i][0], pts[i][1], 0.0)]
+    acc = 0.0
+    prev = pts[i]
+    for k in range(i + 1, n):
+        cur = pts[k]
+        acc += math.hypot(cur[0] - prev[0], cur[1] - prev[1])
+        if acc > hz + 2.0:
+            break
+        sub.append((cur[0], cur[1], acc))
+        prev = cur
+    if len(sub) < 2:
+        return INF, None, None
+    half_w = cfg["lane_half_width_m"]
+    lead, lead_gap = None, INF
+    for t in traffic:
+        parts = [t] + list(t.get("trailers") or ())
+        for p in parts:
+            px, pz = p["x"], p["z"]
+            bd, balong, btx, btz = INF, 0.0, 0.0, 0.0
+            for k in range(len(sub) - 1):
+                ax, az, as_ = sub[k]
+                bx, bz, bs = sub[k + 1]
+                dx, dz = bx - ax, bz - az
+                L2 = dx * dx + dz * dz
+                if L2 < 1e-9:
+                    continue
+                tt = ((px - ax) * dx + (pz - az) * dz) / L2
+                tt = 0.0 if tt < 0.0 else (1.0 if tt > 1.0 else tt)
+                qx, qz = ax + tt * dx, az + tt * dz
+                d = math.hypot(px - qx, pz - qz)
+                if d < bd:
+                    L = math.sqrt(L2)
+                    bd = d
+                    balong = as_ + tt * L
+                    btx, btz = dx / L, dz / L
+            if bd > half_w:
+                continue
+            if balong <= 0.0 or balong > hz:
+                continue
+            tfx, tfz = quat_forward_xz(p["q"])
+            tnorm = math.hypot(tfx, tfz) or 1.0
+            if (tfx * btx + tfz * btz) / tnorm < cfg["same_dir_dot"]:
+                continue
+            gap = balong - cfg["ego_front_m"] - p["len"] * 0.5
+            if gap < lead_gap:
+                lead, lead_gap = t, gap
+    if lead is None:
+        return INF, None, None
+    return _follow_target(lead, lead_gap, speed, cfg)
 
 
 def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0):
@@ -963,6 +1042,19 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
         fc_eff["horizon_m"] = max(fc_eff["horizon_m"], fc_eff["min_gap_m"] + 40.0)
     v_follow, why_follow, gap_follow = follow_speed_limit(
         traffic, x, z, heading, speed, fc_eff, lane_offset=lane_off)
+    # 弯道/匝道上再沿参考路线投影探测一次:车体系矩形会把弯过去之后的前车当旁车道,
+    # 取两者更保守的限速(间距按更小的那个)。超车变道时参考线仍是原车道,
+    # 投影会把原车道慢车误判成本车道前车,此时只用带 lane_offset 的车体系探测。
+    if ov_label and overtake.phase in ("passing", "returning"):
+        v_route, why_route, gap_route = INF, None, None
+    else:
+        v_route, why_route, gap_route = follow_speed_limit_route(
+            traffic, pts, i, speed, fc_eff, lane_offset=lane_off)
+    if v_route < v_follow:
+        v_follow, why_follow = v_route, why_route
+        gap_follow = gap_route
+    elif gap_route is not None and (gap_follow is None or gap_route < gap_follow):
+        gap_follow = gap_route
     if why_follow:
         cands.append((why_follow, v_follow))
 

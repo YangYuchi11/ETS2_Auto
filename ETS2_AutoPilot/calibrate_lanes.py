@@ -27,7 +27,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def clusters(vals, tol=0.35, min_n=8):
+def clusters(vals, tol=0.35, min_n=8, fallback_n=2):
+    """返回稳定簇 [(中位数, 样本数)]。
+
+    样本够多时用 min_n(8) 过滤噪声;样本本身少于 min_n 的冷门 look(如 5 车道
+    ger28 只有 6 个端点样本)退回 fallback_n(2),否则这些 look 永远不会被实测校正,
+    一直沿用 (n-0.5)*4.5 的公式(ger28 给 20.25m,实测最右可通行车道只有 +6.75m,
+    车顺着路线压出路外卡住)。"""
     if not vals:
         return []
     vs = sorted(vals)
@@ -39,7 +45,8 @@ def clusters(vals, tol=0.35, min_n=8):
             out.append(cur)
             cur = [v]
     out.append(cur)
-    return [(statistics.median(c), len(c)) for c in out if len(c) >= min_n]
+    need = min_n if len(vs) >= min_n else fallback_n
+    return [(statistics.median(c), len(c)) for c in out if len(c) >= need]
 
 
 def main():

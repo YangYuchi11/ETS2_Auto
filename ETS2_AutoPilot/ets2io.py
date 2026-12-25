@@ -112,6 +112,7 @@ PARAM_LIMITS = {
     "follow.min_gap_m": (2.0, 50.0),
     "follow.kp_gap": (0.05, 3.0),
     "follow.emergency_gap_m": (1.0, 20.0),
+    "follow.a_brake_mps2": (0.5, 8.0),
     "follow.same_dir_dot": (-1.0, 1.0),
     "follow.ego_front_m": (0.0, 10.0),
     "takeover.input_steer_threshold": (0.01, 1.0),

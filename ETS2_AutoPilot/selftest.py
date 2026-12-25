@@ -383,6 +383,40 @@ def main():
         0, 0, 0.0, 15.0, FC)
     ck("多挂取最靠后的一节", gap < 0.0 and v == 0.0, "gap=%.1fm" % gap)
 
+    # 前车 10m/s、间距 73m:线性跟车给 23.2m/s,但刹车距离上限只允许 sqrt(v_lead²+2*a*(gap-emergency))
+    v_brk, why_brk, gap_brk = control.follow_speed_limit(
+        [veh(80, speed=10.0)], 0, 0, 0.0, 22.0, FC)
+    want_brk = math.sqrt(10.0 ** 2 + 2.0 * FC["a_brake_mps2"] * (gap_brk - FC["emergency_gap_m"]))
+    ck("跟车刹车距离上限:高速探到慢车立刻压到能刹住的速度",
+       near(v_brk, want_brk, 0.05) and "制动距离" in (why_brk or ""),
+       "v=%.1f 期望=%.1f %s" % (v_brk, want_brk, why_brk or ""))
+    v_nc, why_nc, _ = control.follow_speed_limit(
+        [veh(60, speed=10.0)], 0, 0, 0.0, 22.0, FC)
+    ck("跟车刹车距离上限:间距近时线性跟车更保守",
+       "制动距离" not in (why_nc or ""), "v=%.2f %s" % (v_nc, why_nc or ""))
+
+    # 弯道/匝道:前车在弯过去之后,车体系矩形判成旁车道;沿路线投影能提前发现
+    arc = [(30.0 * math.sin(a), -30.0 * (1.0 - math.cos(a)), 1000.0 - 30.0 * a)
+           for a in [i * 0.05 for i in range(80)]]
+    # 车在弧线起点朝东(弧线切向),前车放在弧线上约 60m 弧长处,朝向与弧线一致
+    kcar = 40
+    fx, fz = arc[kcar + 1][0] - arc[kcar][0], arc[kcar + 1][1] - arc[kcar][1]
+    ang = math.atan2(-fx, -fz)
+    qcar = (0.0, math.sin(ang / 2.0), 0.0, math.cos(ang / 2.0))
+    car = {"x": arc[kcar][0], "y": 0.0, "z": arc[kcar][1], "q": qcar,
+           "w": 2.5, "h": 3.0, "len": 4.5, "speed": 0.0, "accel": 0.0,
+           "id": 9, "is_tmp": False, "trailers": []}
+    v_ego, _, gap_ego = control.follow_speed_limit([car], arc[0][0], arc[0][1], 0.75, 15.0, FC)
+    v_rt, why_rt, gap_rt = control.follow_speed_limit_route([car], arc, 0, 15.0, FC)
+    ck("路线投影跟车:弯道后的前车能被发现(车体系会漏)",
+       v_rt < control.INF and gap_rt is not None and gap_rt > 20.0,
+       "route v=%.1f gap=%s | ego v=%.1f gap=%s" % (v_rt, gap_rt, v_ego, gap_ego))
+    v_empty, _, _ = control.follow_speed_limit_route([], arc, 0, 15.0, FC)
+    ck("路线投影跟车:无车不限速", v_empty == control.INF)
+    car_back = dict(car, x=arc[0][0] - 20.0, z=arc[0][1] + 20.0, q=Q_SOUTH)
+    v_back, _, _ = control.follow_speed_limit_route([car_back], arc, 0, 15.0, FC)
+    ck("路线投影跟车:对向车忽略", v_back == control.INF)
+
     # 共享内存里挂车是紧跟车头的 3 个槽,偏移/步长必须对
     stride = io.VEH_ITEM.size + 3 * io.TRAILER_ITEM.size
     buf = bytearray(io.TRAFFIC_SIZE)
