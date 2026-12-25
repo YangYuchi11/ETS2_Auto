@@ -37,6 +37,14 @@
     "arrive_speed_mps": 8.0,
     "arrive_decel_mps2": 1.5
   },
+  "refuel": {
+    "_comment": "低油量自动找最近加油站:油量比例 <= fuel_fraction 或剩余续航 <= range_km 时,在道路图上找最近可达加油站并改道过去;油量恢复到阈值以上自动退出。找不到可达加油站则按原路线继续。",
+    "enabled": true,
+    "fuel_fraction": 0.2,
+    "range_km": 120.0,
+    "max_cost_m": 20000.0,
+    "replan_s": 3.0
+  },
   "steering": {
     "wheelbase_m": 4.0,
     "max_steer_rad": 0.6,

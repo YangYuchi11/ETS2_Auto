@@ -1160,6 +1160,44 @@ def main():
     ck("旧调用方式(不传 overtake/lanes)行为不变", r_old["overtake"] == "" and "超车" not in r_old["tag"])
 
     print("=" * 78)
+    print("L. 低油量自动找加油站")
+    print("=" * 78)
+    import refuel
+    RC = CFG["refuel"]
+    ck("低油量阈值:油量 50/600 且续航 103km -> 需要找加油站",
+       refuel.should_refuel(50.6, 600.0, 103.0, RC) is True)
+    ck("低油量阈值:油量 400/600 续航 900km -> 不需要",
+       refuel.should_refuel(400.0, 600.0, 900.0, RC) is False)
+    ck("低油量阈值:油量 0 -> 不规划(已熄火交给提示)",
+       refuel.should_refuel(0.0, 600.0, 0.0, RC) is False)
+    ck("低油量阈值:关闭开关时不触发",
+       refuel.should_refuel(10.0, 600.0, 30.0, dict(RC, enabled=False)) is False)
+    ck("油量恢复:50/600 -> 300/600 退出找加油站",
+       refuel.refueled(300.0, 600.0, 700.0, RC) is True)
+    ck("油量恢复:50/600 -> 120/600 仍在找",
+       refuel.refueled(120.0, 600.0, 100.0, RC) is False)
+
+    # 小图:1-2-3-4 一条直路,3 号节点上有加油站
+    nodes = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -100.0), 3: (0.0, 0.0, -200.0), 4: (0.0, 0.0, -300.0)}
+    lanes = {(1, 2): (2.0, 0.0), (2, 3): (2.0, 0.0), (3, 4): (2.0, 0.0)}
+    meta = {"1_2": [1, 0], "2_3": [1, 0], "3_4": [1, 0]}
+    gas = [(0.0, -200.0)]
+    gr = refuel.GasRouter(nodes, lanes, meta, {}, {}, gas)
+    # 车在节点 1 附近朝南(h=0.0 -> 前方 (0,-1))
+    res = gr.route_to_gas(0.0, 5.0, 0.0)
+    ck("道路图找最近加油站:沿单向路找到 3 号节点",
+       res is not None and res["path"] == [1, 2, 3] and abs(res["cost_m"] - 205.0) < 20.0,
+       repr(res and (res["path"], round(res["cost_m"], 1))))
+    rroute = refuel.build_refuel_route(res, {k: v[:2] for k, v in nodes.items()})
+    ck("改道路线可转成 route_points 输入", len(rroute) == 3 and rroute[0][0] == 1 and rroute[-1][0] == 3)
+    # 反向:车朝北,单向路只能向南 -> 找不到(没有对向车道)
+    res_back = gr.route_to_gas(0.0, 5.0, 0.5)
+    ck("道路图找最近加油站:方向不对不瞎改道", res_back is None)
+    # 没有加油站 -> None
+    gr2 = refuel.GasRouter(nodes, lanes, meta, {}, {}, [])
+    ck("道路图找最近加油站:无加油站 -> None", gr2.route_to_gas(0.0, 5.0, 0.0) is None)
+
+    print("=" * 78)
     print("通过 %d,失败 %d" % (PASS, FAIL))
     print("ALL PASS" if FAIL == 0 else "SOME FAILED —— 不要上车,先修")
     return 0 if FAIL == 0 else 1

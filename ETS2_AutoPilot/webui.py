@@ -717,8 +717,14 @@ function render(s){
   // 燃油/熄火告警:燃油耗尽时控制层仍会显示"目标xxkm/h"但车不会动,必须显式提示
   let warn = '';
   if(s.engine_on===false) warn = '发动机熄火(燃油耗尽?),请加油或救援后重试';
+  else if(s.refuel && s.refuel_gas_m!=null) warn = '低油量:自动改道去最近加油站 ' + (s.refuel_gas_m/1000).toFixed(1) + 'km';
   else if(s.fuel_warning && s.fuel_l!=null && +s.fuel_l<=0) warn = '燃油耗尽,请加油';
   else if(s.fuel_warning) warn = '低油量' + (s.fuel_range_km!=null ? ',续航约' + Math.round(s.fuel_range_km) + 'km' : '');
+  // 距离路线太远导致自动驾驶无法启用/被安全停车:明确提示怎么处理
+  else if(/偏离路线/.test(s.tag||'')) {
+    warn = '离导航路线太远(偏离' + (s.off_m!=null ? Math.round(s.off_m) : '?') + 'm),自动驾驶无法启用:' +
+           '请手动把车开回路线附近,或重新设置导航后再启用';
+  }
   if(warn) setErr(warn);
   rows(s); draw(s.view);
 
