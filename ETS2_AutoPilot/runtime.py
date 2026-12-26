@@ -363,6 +363,17 @@ class Runner:
                                              seg[k][1] - seg[k - 1][1]))
         total = cum[-1]
         rroute = [(seg[k][0], seg[k][1], total - cum[k]) for k in range(len(seg))]
+        if len(rroute) < 3:
+            # 已经到加油站门口(路线只剩 1~2 个点):补点避免 plan 报"路线点不足",
+            # 并提示用户手动进站加油(加油站停靠/加油是游戏交互,自动开不进油泵)
+            last = rroute[-1]
+            while len(rroute) < 3:
+                rroute.append((last[0], last[1], 0.0))
+            if not getattr(self, "_refuel_arrived", False):
+                self._refuel_arrived = True
+                self.log("已到加油站门口(前方%.0fm),请手动进站加油" % found["ahead_m"])
+        else:
+            self._refuel_arrived = False
         if not self._refuel:
             self.log("低油量:任务路线前方 %.1fkm 有加油站(横向%.0fm),顺路去加油(续航%s)"
                      % (found["ahead_m"] / 1000.0, found["lat_m"],

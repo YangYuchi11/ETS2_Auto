@@ -1278,6 +1278,19 @@ def main():
     ck("Runner 顺路找加油站:开关关闭时不触发",
        r_rt2._maybe_refuel(r_rt2._tt.state(), (0.0, 0.0, 0.0), cfg_r, gpts) is None)
 
+    # 已经到加油站门口:任务路线只剩 1 个点到加油站,补点避免 plan 报"路线点不足"
+    cfg_r["refuel"]["enabled"] = True
+    gp2 = os.path.join(tmpg, "gas2.json")
+    json.dump([[3.0, -71.0]], open(gp2, "w"))
+    cfg_r["map"]["gas_file"] = gp2
+    r_rt3 = runtime.Runner(cfg_r, _RefTT(100.0, 80.0), FakeReaders([]),
+                           {1000 + i: (0.0, 0.0, -float(i)) for i in range(100)}, dry=True)
+    short_pts = [(0.0, -70.0, 10.0), (0.0, -71.0, 5.0), (0.0, -72.0, 0.0)]
+    rr_short = r_rt3._maybe_refuel(r_rt3._tt.state(), (0.0, -70.0, 0.0), cfg_r, short_pts)
+    ck("Runner 顺路找加油站:到加油站门口路线补足 3 点",
+       rr_short is not None and len(rr_short) >= 3,
+       "len=%s" % (len(rr_short) if rr_short else None))
+
     print("=" * 78)
     print("M. 换车一键标定")
     print("=" * 78)
