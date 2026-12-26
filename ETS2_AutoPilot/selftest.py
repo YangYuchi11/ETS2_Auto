@@ -1222,6 +1222,42 @@ def main():
     f6 = refuel.find_gas_on_route(rpts, [], 0, max_lat_m=20.0)
     ck("路线顺路找加油站:没有加油站 -> None", f6 is None, repr(f6))
 
+    # Runner._maybe_refuel 端到端:用假 TT/Readers + 临时 gas 文件跑一遍
+    class _RefTT:
+        def __init__(self, fuel, rng):
+            self._s = state(speed=10.0)
+            self._s["truck.fuel.amount"] = fuel
+            self._s["truck.fuel.capacity"] = 600.0
+            self._s["truck.fuel.range"] = rng
+            self._s["truck.world.placement"] = [0.0, 0.0, 0.0, 0.0]
+        def inputs(self):
+            return {"steering": "float", "aforward": "float", "abackward": "float"}
+        def state(self):
+            return dict(self._s)
+        def set_axis(self, a, v):
+            return True
+        def neutral(self):
+            pass
+    tmpg = tempfile.mkdtemp()
+    gp = os.path.join(tmpg, "gas.json")
+    json.dump([[3.0, -70.0]], open(gp, "w"))
+    cfg_r = copy.deepcopy(CFG)
+    cfg_r["map"]["gas_file"] = gp
+    cfg_r["route"]["lane_offset_m"] = 0.0
+    r_rt = runtime.Runner(cfg_r, _RefTT(100.0, 80.0), FakeReaders([]),
+                          {1000 + i: (0.0, 0.0, -float(i)) for i in range(100)}, dry=True)
+    gpts = [(0.0, -float(i), 500.0 - i) for i in range(100)]
+    rr_ = r_rt._maybe_refuel(r_rt._tt.state(), (0.0, 0.0, 0.0), cfg_r, gpts)
+    ck("Runner 顺路找加油站:低油量时返回去加油站路线",
+       rr_ is not None and len(rr_) > 50 and rr_[-1][0] == 3.0 and rr_[-1][1] == -70.0,
+       "len=%s" % (len(rr_) if rr_ else None))
+    # 关闭开关 -> 不触发
+    cfg_r["refuel"]["enabled"] = False
+    r_rt2 = runtime.Runner(cfg_r, _RefTT(100.0, 80.0), FakeReaders([]),
+                           {1000 + i: (0.0, 0.0, -float(i)) for i in range(100)}, dry=True)
+    ck("Runner 顺路找加油站:开关关闭时不触发",
+       r_rt2._maybe_refuel(r_rt2._tt.state(), (0.0, 0.0, 0.0), cfg_r, gpts) is None)
+
     print("=" * 78)
     print("M. 换车一键标定")
     print("=" * 78)
