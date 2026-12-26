@@ -717,6 +717,41 @@ def main():
     ck("stop 后归零", tt2.sent[-3:] == [("steering", 0.0), ("aforward", 0.0), ("abackward", 0.0)],
        repr(tt2.sent[-3:]))
 
+    # F5b 卡住保护:目标要开、油门踩着但车速一直为 0(顶到施工围挡/护栏等) ->
+    # 自动停控、归零三轴并在日志里提示;正常到达终点减速(目标速度低)不误触发
+    class StuckTT(FakeTT):
+        def __init__(self, st):
+            super().__init__()
+            self._st = st
+
+        def state(self):
+            return self._st
+
+    cfg_sk = copy.deepcopy(CFG)
+    cfg_sk["stuck"]["sec"] = 0.8
+    tt_sk = StuckTT(state(speed=0.0))
+    r_sk = runtime.Runner(cfg_sk, tt_sk, FakeReaders(route), table, dry=False)
+    r_sk.start()
+    r_sk.set_enabled(True)
+    time.sleep(1.4)
+    snap_sk = r_sk.snapshot()
+    logged_sk = any("疑似顶住障碍物" in m for _t, m in r_sk.logs)
+    r_sk.stop()
+    ck("卡住保护:顶着障碍不动 -> 停控归零并提示",
+       logged_sk and snap_sk.get("enabled") is False and ("aforward", 0.0) in tt_sk.sent,
+       "logged=%s en=%s" % (logged_sk, snap_sk.get("enabled")))
+    tt_end = StuckTT(state(x=0.0, z=-78.0, speed=0.0))
+    route_end = [(uid0 + i, float(79 - i), 100.0) for i in range(80)]
+    r_end = runtime.Runner(cfg_sk, tt_end, FakeReaders(route_end), table, dry=False)
+    r_end.start()
+    r_end.set_enabled(True)
+    time.sleep(1.2)
+    snap_end = r_end.snapshot()
+    logged_end = any("疑似顶住障碍物" in m for _t, m in r_end.logs)
+    r_end.stop()
+    ck("卡住保护:终点减速/计划内停车不误触发", (not logged_end) and snap_end.get("enabled") is True,
+       "logged=%s en=%s tag=%s" % (logged_end, snap_end.get("enabled"), snap_end.get("tag")))
+
     # F6 转向走 ETS2LAPluginInput(比例通道):每拍都写插件,TruckTel 不再发 steering
     ck("ETS2LAPluginInput 结构 26 字节", io.INPUT_SIZE == 26 and io.INPUT_FMT.size == 26)
     _b = io.INPUT_FMT.pack(0.3, True, 123.5, 0.0, False, 0.0)

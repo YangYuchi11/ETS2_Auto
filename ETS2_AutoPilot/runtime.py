@@ -161,6 +161,7 @@ class Runner:
         self._refuel_info = None          # {cost_m, gas, target}
         self._refuel_next = 0.0
         self._route_j = None              # 上一拍投影段号(进度窗口,防自重叠绕圈)
+        self._stuck_t = 0.0               # 卡住检测:目标要开、踩着油门却不动持续了几秒
         self._overtake = control.Overtake()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -219,6 +220,7 @@ class Runner:
             self._snap["enabled"] = bool(on)
         if not on:
             self._neutral()
+            self._stuck_t = 0.0
         if self._mppi is not None:
             self._mppi.reset()          # 重新启用时不要沿用上一次的控制序列
         self._overtake.reset()
@@ -589,6 +591,34 @@ class Runner:
                     self._off_log_t = now_t2
                     self.log("自动驾驶未启用:离导航路线太远(%s),请手动把车开回路线附近或重设导航后再启用"
                              % (r.get("tag") or ""))
+            # 卡住保护:控制器要往前开、油门踩着却长时间不动(顶到施工围挡/护栏/路缘/没被
+            # 跟车看到的障碍物),继续给油只会把车顶坏。停掉控制、归零三轴,提示人工处理。
+            # 红灯/道闸/跟车/终点/安全停车这些"计划内停车"不算。
+            sk = cfg.get("stuck") or {}
+            if sk.get("enabled", True):
+                spd = abs(state.get("truck.speed", 0.0) or 0.0)
+                bind = r.get("bind") or ""
+                hold = any(s in bind for s in ("红灯", "道闸", "跟车", "终点", "安全停车"))
+                wants_go = (not r.get("failsafe") and not hold
+                            and r.get("v_target", 0.0) > float(sk.get("v_target_mps", 3.0))
+                            and (r.get("throttle", 0.0) or 0.0) > float(sk.get("throttle", 0.15))
+                            and (r.get("brake", 0.0) or 0.0) < 0.05)
+                if wants_go and spd < float(sk.get("speed_mps", 0.4)):
+                    self._stuck_t += dt_tick
+                else:
+                    self._stuck_t = 0.0
+                lim_s = float(sk.get("sec", 3.0))
+                if self._stuck_t >= lim_s:
+                    self._stuck_t = 0.0
+                    self.log("疑似顶住障碍物:目标%.0fkm/h、油门%.2f 但速度 %.1fkm/h 持续%.1fs,"
+                             "已停止控制并归零三轴;请手动倒车/绕行(或按 F1 用拖吊服务)后再启用"
+                             % (r.get("v_target", 0.0) * 3.6, r.get("throttle", 0.0), spd * 3.6, lim_s))
+                    self.set_enabled(False)
+                    with self._lock:
+                        self._snap["tag"] = "疑似卡住(顶到障碍物),已停止控制,请手动处理"
+                        self._snap["bind"] = "卡住保护"
+                    time.sleep(period)
+                    continue
             # 空挡(N)时油门只会空转:如果能正常行驶却挂在空挡,脉冲按一下 geardrive
             # (需 TruckTel config.yaml 声明 input.binary.geardrive 并重启游戏;没声明就安全忽略)
             if (not r.get("failsafe") and r.get("v_target", 0.0) > 0.5

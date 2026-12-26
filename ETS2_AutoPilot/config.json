@@ -192,5 +192,13 @@
     "toggle_vk": 119,
     "quit_vk": 120,
     "_comment": "119=VK_F8 开关,120=VK_F9 退出。改键查 Windows 虚拟键码表。"
+  },
+  "stuck": {
+    "_comment": "卡住保护:控制器目标要往前开(v_target > v_target_mps)、油门 > throttle、没刹车,但车速 < speed_mps 持续 sec 秒,判定为顶到障碍物(施工围挡/护栏/路缘等),自动停止控制并归零三轴、提示人工倒车或拖吊。红灯/道闸/跟车/终点/安全停车等计划内停车不算。",
+    "enabled": true,
+    "speed_mps": 0.4,
+    "v_target_mps": 3.0,
+    "throttle": 0.15,
+    "sec": 3.0
   }
 }
