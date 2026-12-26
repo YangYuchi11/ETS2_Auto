@@ -267,6 +267,19 @@ def main():
        and all(xs2[i] >= xs2[i + 1] - 0.5 for i in range(len(xs2) - 1)),
        str([(round(p[0], 1), round(p[1], 1)) for p in rp_x2]))
 
+    # 补曲线用 Hermite 样条:端点在节点上、端切线等于节点 rotation;S 弯(两端切线
+    # 偏角相反)弦中点横向偏差 > 0,直线(切线沿弦)偏差为 0
+    import make_map_roads as mmr
+    hz = mmr.hermite(0.0, 0.0, 100.0, 0.0, 0.15, -0.15)      # 弦沿 +x,两端切线向 ±z 偏
+    hz_lat = max(abs(p[1]) for p in hz[1:-1])
+    hl = mmr.hermite(0.0, 0.0, 100.0, 0.0, 0.0, 0.0)
+    hl_lat = max(abs(p[1]) for p in hl[1:-1])
+    ck("Hermite 补曲线:端点在节点、S 弯横向偏移、直线不偏",
+       near(hz[0][0], 0.0, 1e-6) and near(hz[-1][0], 100.0, 1e-6)
+       and near(hz[0][1], 0.0, 1e-6) and near(hz[-1][1], 0.0, 1e-6)
+       and hz_lat > 1.0 and hl_lat < 1e-6,
+       "s_lat=%.2f line_lat=%.4f" % (hz_lat, hl_lat))
+
     # 稀疏路线节点:两节点间距 95m,车走到中间(离最近节点 32m)不能误报偏离
     sparse = [(0.0, -43.0, 927.0), (0.0, -138.0, 608.0), (0.0, -200.0, 324.0),
               (0.0, -260.0, 0.0)]
