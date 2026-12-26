@@ -288,6 +288,12 @@ def main():
     r_st2 = control.plan(st_stale2, [(0.0, -float(i), 200.0 - i) for i in range(80)], [], [], cfg0)
     ck("路线缓存过期:标注差异 >80m 且 >30% -> 刹停提示",
        r_st2["bind"] == "安全停车" and "过期" in r_st2["tag"], r_st2["tag"])
+    # 游戏导航已到终点(navdist≈0)但缓存路线还差几十米:是已到达,不是缓存过期
+    st_arr = state(speed=5.0)
+    st_arr["truck.navigation.distance"] = 0.0
+    r_arr = control.plan(st_arr, [(0.0, -float(i), 110.0 - i) for i in range(80)], [], [], cfg0)
+    ck("游戏导航已到终点:不误报缓存过期,走终点减速", "过期" not in r_arr["tag"]
+       and ("终点" in r_arr["tag"] or r_arr["bind"] == "终点接近"), r_arr["tag"])
 
     # 终点停车:剩余 60m 内按 √(2ad) 降到 0,剩余 0 时目标 0 并保持制动
     end20 = [(0.0, -float(i), max(0.0, 20.0 - i)) for i in range(40)]
@@ -309,11 +315,11 @@ def main():
     turn_pts = [(0.0, 0.0, 100.0), (0.0, -20.0, 80.0), (14.0, -34.0, 40.0), (30.0, -40.0, 0.0)]
     v_now, d_sh = control.curve_speed_limit(turn_pts, 0, CFG["speed"])
     ck("急转限速:45° 弯按转角取保守半径并考虑刹车距离",
-       d_sh is not None and abs(d_sh - 20.0) < 0.1 and 7.2 < v_now < 7.8,
+       d_sh is not None and abs(d_sh - 20.0) < 0.1 and 8.0 < v_now < 8.3,
        "v_now=%.2f m/s d_sharp=%.1f" % (v_now, d_sh or -1))
     r_turn = control.plan(state(speed=13.9, limit=25.0), turn_pts, [], [], cfg0)
-    ck("急转限速:50km/h 接近 45° 弯提前压到约 27km/h",
-       r_turn["bind"] == "弯道" and 7.2 < r_turn["v_target"] < 7.8,
+    ck("急转限速:50km/h 接近 45° 弯提前压到约 29km/h",
+       r_turn["bind"] == "弯道" and 8.0 < r_turn["v_target"] < 8.3,
        "v=%.1fkm/h %s" % (r_turn["v_target"] * 3.6, r_turn["bind"]))
 
     print("=" * 78)
@@ -1111,7 +1117,7 @@ def main():
     ck("单车道不超车", ok_idle and "2车道" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
     ok_idle, r_i = _idle_after([slow], {"lanes_now": 2, "lanes_min": 1})
     ck("前方车道减少不超车", ok_idle and "车道减少" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
-    ok_idle, r_i = _idle_after([veh(20.0, lat=0.0, speed=21.0)], lanes_2)
+    ok_idle, r_i = _idle_after([veh(20.0, lat=0.0, speed=23.5)], lanes_2)
     ck("前车不慢不超车", ok_idle and "前车不慢" in (r_i["overtake_why"] or ""), r_i["overtake_why"])
     ok_idle, r_i = _idle_after([], lanes_2)
     ck("本车道无前车不超车", ok_idle and "无前车" in (r_i["overtake_why"] or ""), r_i["overtake_why"])

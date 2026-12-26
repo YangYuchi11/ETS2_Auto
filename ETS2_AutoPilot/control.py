@@ -961,6 +961,10 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
     else:
         nav_dist = None
     if nav_dist is not None and nav_dist >= 0.0:
+        # 游戏导航已到终点(nav_dist≈0)而缓存路线还剩一点(插件最后一个节点离终点还有几十米):
+        # 这不是缓存过期,而是已经到达——把剩余距离按 0 处理,让终点减速逻辑把车停稳接管。
+        if nav_dist <= 5.0 and remaining <= R.get("arrive_m", 60.0) + 150.0:
+            remaining = 0.0
         diff = abs(nav_dist - remaining)
         if diff > R.get("stale_route_m", 80.0) and diff > 0.30 * max(nav_dist, remaining, 1.0):
             return failsafe(state, cfg,

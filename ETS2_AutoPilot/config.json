@@ -100,19 +100,19 @@
     "input_pedal_threshold": 0.15
   },
   "speed": {
-    "cap_mps": 22.0,
+    "cap_mps": 24.4,
     "a_lat_max_mps2": 2.5,
     "curve_window_m": 45.0,
     "curve_lookahead_m": 120.0,
-    "curve_brake_mps2": 2.0,
+    "curve_brake_mps2": 2.5,
     "curve_tangent_win_m": 8.0,
     "curve_sharp_r_m": 30.0,
     "curve_sharp_a_scale": 0.45,
     "curve_sharp_brake_scale": 0.55,
     "limit_offset_mps": 0.0,
-    "kp": 0.1,
+    "kp": 0.15,
     "brake_gain": 3.0,
-    "max_throttle": 0.5,
+    "max_throttle": 0.8,
     "max_brake": 1.0,
     "hold_brake": 0.25,
     "fail_brake": 0.6
