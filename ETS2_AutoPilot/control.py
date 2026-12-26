@@ -40,7 +40,7 @@ def project_on_route(pts, x, z, limit, start=0):
     可达 30~60m,会误报"偏离路线"刹停。
     start: 从第几个线段开始搜(进度窗口,避免路线自重叠时吸到后面的重复段)。"""
     n = min(len(pts), limit)
-    s = max(0, min(int(start), n - 1))
+    s = max(0, min(int(start), n - 2))   # 起点不能越过最后一条线段(否则 best 为 None)
     if n < 1:
         return 0, 0.0, x, z, INF, 0.0
     if n < 2:
@@ -897,7 +897,7 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
     # 给了 prev_j(上一拍投影段号)时优先在 [prev_j-2, prev_j+window] 的进度窗口里搜,
     # 窗口内找不到(偏离窗口内所有点 > off_route_m)才回退全量搜索。
     j, t, projx, projz, off, remaining = project_on_route(pts, x, z, len(pts))
-    if prev_j is not None and prev_j >= 0:
+    if prev_j is not None and 0 <= prev_j < len(pts) - 1:
         win = int(R.get("project_window", 80))
         jw, tw, pxw, pzw, offw, remw = project_on_route(
             pts, x, z, min(len(pts), prev_j + win + 1), start=max(0, prev_j - 2))

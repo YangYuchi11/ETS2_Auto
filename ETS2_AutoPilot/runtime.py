@@ -470,6 +470,17 @@ class Runner:
             refuel_route = self._maybe_refuel(state, ego, cfg)
             if refuel_route:
                 route_raw = refuel_route
+            # 路线变了(改导航/改道):上一拍的投影段号 prev_j 对新路线无意义,
+            # 不清会越界(实测短路线 36 项时 prev_j=1097 导致 project_on_route 崩溃)
+            try:
+                _rt_sig = (len(route_raw), route_raw[0][0] if route_raw else None,
+                           route_raw[-1][0] if route_raw else None,
+                           bool(refuel_route))
+            except (TypeError, IndexError):
+                _rt_sig = None
+            if _rt_sig != getattr(self, "_rt_sig", None):
+                self._rt_sig = _rt_sig
+                self._route_j = None
             pts = io.route_points(route_raw, self._table, lanes=self._lanes,
                                   fallback_offset=cfg["route"].get("lane_offset_m", 0.0),
                                   adj=self._adj, ego=ego, turns=self._turns,
