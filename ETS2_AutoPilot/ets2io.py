@@ -785,6 +785,90 @@ def offset_polyline(pts, seg_offsets):
     return out
 
 
+def _end_tangent(base, at_end):
+    """折线端点处、沿行驶方向的单位切线(跳过 <0.5m 的重复点);取不到返回 None。"""
+    import math
+    n = len(base)
+    if n < 2:
+        return None
+    if at_end:
+        x0, z0 = base[-1][0], base[-1][1]
+        rng = range(n - 2, -1, -1)
+    else:
+        x0, z0 = base[0][0], base[0][1]
+        rng = range(1, n)
+    for i in rng:
+        dx, dz = base[i][0] - x0, base[i][1] - z0
+        L = math.hypot(dx, dz)
+        if L > 0.5:
+            if at_end:
+                return -dx / L, -dz / L      # 终点:切线朝行驶方向(从内点指向终点)
+            return dx / L, dz / L
+    return None
+
+
+def _lat_from_line(px, pz, qx, qz, tx, tz):
+    """点 (px,pz) 相对过 (qx,qz)、单位方向 (tx,tz) 的直线的横向偏移(右正)。"""
+    return (px - qx) * (-tz) + (pz - qz) * tx
+
+
+def _blend_vals(base, o0, o1):
+    """沿折线把横向偏移从 o0 平滑(smoothstep)过渡到 o1;返回每个顶点的偏移(len(base))。"""
+    import math
+    cum = [0.0]
+    for i in range(1, len(base)):
+        cum.append(cum[-1] + math.hypot(base[i][0] - base[i - 1][0],
+                                        base[i][1] - base[i - 1][1]))
+    total = cum[-1] or 1.0
+    vals = []
+    for s in cum:
+        t = s / total
+        t = t * t * (3.0 - 2.0 * t)
+        vals.append(o0 + (o1 - o0) * t)
+    return vals
+
+
+def _shift_by_vals(base, vals):
+    """按逐顶点横向偏移(右正)平移折线。顶点法线取相邻两段右法线的角平分线
+    (按 1/cos(半转角) 放大,保证横向位移量等于 vals[i])。不用 offset_polyline
+    的斜接交点:偏移量沿路变化时,近平行的两段偏移线交点可能跑到十几米外,
+    产生往回折的点。"""
+    import math
+    n = len(base)
+    if n < 2:
+        return list(base)
+    seg_n = []
+    for i in range(n - 1):
+        dx = base[i + 1][0] - base[i][0]
+        dz = base[i + 1][1] - base[i][1]
+        L = math.hypot(dx, dz)
+        seg_n.append(None if L < 1e-9 else (-dz / L, dx / L))
+    out = []
+    for i in range(n):
+        na = seg_n[i - 1] if i > 0 else None
+        nb = seg_n[i] if i < n - 1 else None
+        if na is not None and nb is not None:
+            nx, nz = na[0] + nb[0], na[1] + nb[1]
+            L = math.hypot(nx, nz)
+            if L > 1e-6:
+                nx, nz = nx / L, nz / L
+                c = max(0.3, na[0] * nx + na[1] * nz)
+                o = vals[i] / c
+            else:
+                nx, nz = nb
+                o = vals[i]
+        elif nb is not None:
+            nx, nz = nb
+            o = vals[i]
+        elif na is not None:
+            nx, nz = na
+            o = vals[i]
+        else:
+            nx = nz = o = 0.0
+        out.append((base[i][0] + o * nx, base[i][1] + o * nz) + tuple(base[i][2:]))
+    return out
+
+
 def route_points(route, table, lanes=None, fallback_offset=0.0, adj=None, ego=None,
                  turns=None, curves=None):
     """uid 序列 -> [(x, z, dist_to_end)],只取水平面;查不到的 uid 跳过。
@@ -841,18 +925,36 @@ def route_points(route, table, lanes=None, fallback_offset=0.0, adj=None, ego=No
                     base = [(float(g[0]), float(g[1]), 0.0) for g in crv]
                     if rev:
                         base.reverse()
-                    if abs(off) > 1e-9:
-                        base = offset_polyline(base, [off] * (len(base) - 1))
-                    seg = [(p[0], p[1]) for p in base]
                 else:
-                    dx, dz = bx - ax, bz - az
-                    L = math.hypot(dx, dz)
-                    if L < 1e-9:
-                        seg = [(ax, az), (bx, bz)]
-                    else:
-                        rx, rz = -dz / L, dx / L
-                        seg = [(ax + off * rx, az + off * rz),
-                               (bx + off * rx, bz + off * rz)]
+                    base = [(ax, az, 0.0), (bx, bz, 0.0)]
+                # 路段两端若接路口导向线,把本段车道偏移接到导向线端点的实际横向位置。
+                # 汇入/驶出段(如 fr hw2 exit one lane:主行车道 -2.25、汇入/出口车道 +2.25)
+                # 在 map_lanes 里存的是主行车道偏移,而相邻 prefab 导向线走的是汇入/出口
+                # 车道;直接按主行车道平移,路段起点/终点会和导向线差 4.5m,衔接吸附后车
+                # 先被拽进主车道、到下一路口又拐回汇入车道(实车:汇入口"往右走一下"/
+                # 一直走内侧车道)。这里沿路段从入口端偏移平滑过渡到出口端偏移,和游戏
+                # prefab 导向线无缝衔接。
+                o0 = o1 = off
+                if turns is not None:
+                    pg = turns.get((uids[k - 1], ua)) if k >= 1 else None
+                    t0 = _end_tangent(base, False)
+                    if pg is not None and len(pg) >= 2 and t0 is not None:
+                        ls = _lat_from_line(pg[-1][0], pg[-1][1], base[0][0], base[0][1],
+                                            t0[0], t0[1])
+                        if 0.6 <= abs(ls - off) <= 10.0:
+                            o0 = ls
+                    ng = turns.get((ub, uids[k + 2])) if k + 2 < len(uids) else None
+                    t1 = _end_tangent(base, True)
+                    if ng is not None and len(ng) >= 2 and t1 is not None:
+                        le = _lat_from_line(ng[0][0], ng[0][1], base[-1][0], base[-1][1],
+                                            t1[0], t1[1])
+                        if 0.6 <= abs(le - off) <= 10.0:
+                            o1 = le
+                if abs(o0 - o1) > 1e-6:
+                    base = _shift_by_vals(base, _blend_vals(base, o0, o1))
+                elif abs(o0) > 1e-9 and len(base) >= 2:
+                    base = offset_polyline(base, [o0] * (len(base) - 1))
+                seg = [(p[0], p[1]) for p in base]
             cum = [0.0]
             for j in range(1, len(seg)):
                 cum.append(cum[-1] + math.hypot(seg[j][0] - seg[j - 1][0],
