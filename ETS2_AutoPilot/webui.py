@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ets2io as io
 import runtime
+import time as _time
+import truckcal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "config.json")
@@ -169,6 +171,41 @@ class Hub:
         return [{"name": n, "path": p, "mul": m, "unit": u, "group": g,
                  "value": cfg_get(self.cfg, p) * m}
                 for n, p, m, u, g in PARAM_META]
+
+    def calibrate_truck(self, seconds=2.5):
+        """换车后一键标定:读当前车辆遥测推导轴距 / 最大前轮转角并写回 config.json。
+
+        轴距来自 truck.wheel.position(前轴/后轴 z 差),瞬时可得;
+        最大前轮转角需要转向输入(effective.steering)样本,停车直行时采不到就保持原值。"""
+        tt = io.TruckTel(self.cfg["trucktel"]["base"], self.cfg["trucktel"]["timeout_s"])
+        s = tt.state()
+        if not s:
+            return {"ok": False, "error": "读不到 TruckTel 遥测(游戏在跑?)"}
+        samples = []
+        n = max(1, int(seconds / 0.25))
+        for _ in range(n):
+            s2 = tt.state() or s
+            ws = s2.get("truck.wheel.steering") or []
+            st = s2.get("truck.wheel.steerable") or []
+            front = [w for w, f in zip(ws, st) if f]
+            if front:
+                samples.append((s2.get("truck.effective.steering"),
+                                sum(front) / len(front)))
+            _time.sleep(0.25)
+        d = truckcal.derive(s, samples)
+        if d["wheelbase_m"] is None:
+            return {"ok": False, "error": "读不到车轮位置(需要 TruckTel 遥测 truck.wheel.position)"}
+        changes = truckcal.apply_to_config(self.cfg, d)
+        if changes:
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, ensure_ascii=False, indent=2)
+            if self.runner is not None:
+                self.runner.reload_config(self.cfg)
+                for path, old, new in changes:
+                    self.runner.log("换车标定:%s %s -> %s" % (
+                        path, ("%.3f" % old) if old is not None else "无", "%.3f" % new))
+        return {"ok": True, "derived": d, "changes": [
+            {"path": p, "old": o, "new": v} for p, o, v in changes]}
 
 
 PAGE = r"""<!doctype html>
@@ -460,6 +497,7 @@ button.ghost:hover{border-color:var(--line2);background:#141d31}
     <h2><svg class="ic"><use href="#i-adjustments"/></svg>参数 · 应用即生效</h2>
     <div id="params"></div>
     <button class="ghost" id="apply"><svg class="ic"><use href="#i-adjustments"/></svg>应用参数并写回 config.json</button>
+    <button class="ghost" id="calibrate"><svg class="ic"><use href="#i-steering-wheel"/></svg>换车一键标定(轴距/转向)</button>
     <button class="ghost" id="reconnect"><svg class="ic"><use href="#i-refresh"/></svg>重新连接</button>
   </section>
 </div>
@@ -751,6 +789,24 @@ async function loop(){
 $('#toggle').onclick = async () => { await api('/api/cmd',{cmd:'toggle'}); };
 $('#estop').onclick  = async () => { await api('/api/cmd',{cmd:'estop'}); };
 $('#reconnect').onclick = async () => { await api('/api/cmd',{cmd:'reconnect'}); META=(await api('/api/meta')).meta; buildParams(); };
+$('#calibrate').onclick = async () => {
+  const b = $('#calibrate');
+  b.innerHTML = svg('steering-wheel') + '标定中…(约2.5秒)';
+  try{
+    const r = await api('/api/calibrate', {});
+    if(!r.ok){ b.innerHTML = svg('alert-triangle') + (r.error || '标定失败'); }
+    else {
+      const ch = r.changes || [];
+      const d = r.derived || {};
+      const msg = ch.length
+        ? ('已更新:' + ch.map(c => c.path.split('.').pop() + ' ' + (+c.new).toFixed(3)).join(' , '))
+        : ('已是最新:轴距 ' + (+d.wheelbase_m).toFixed(3) + 'm' + (d.max_steer_rad!=null ? ' , 转角 ' + (+d.max_steer_rad).toFixed(3) + 'rad' : ''));
+      b.innerHTML = svg('steering-wheel') + msg;
+      META = (await api('/api/meta')).meta; buildParams();
+    }
+  }catch(e){ b.innerHTML = svg('alert-triangle') + ('标定失败:' + e); }
+  setTimeout(()=>{ b.innerHTML = svg('steering-wheel') + '换车一键标定(轴距/转向)'; }, 4200);
+};
 $('#apply').onclick = async () => {
   const updates = {};
   document.querySelectorAll('#params input').forEach(i => {
@@ -816,6 +872,9 @@ class DemoHub(Hub):
             self.msg = "演示模式无需连接游戏"
         return None
 
+    def calibrate_truck(self):
+        return {"ok": False, "error": "演示模式:不连接游戏,无法读取车轮遥测"}
+
 
 def make_handler(hub):
     class H(BaseHTTPRequestHandler):
@@ -855,6 +914,8 @@ def make_handler(hub):
             if path == "/api/cmd":
                 err = hub.cmd(payload.get("cmd", ""))
                 self._send(200, {"ok": err is None, "error": err})
+            elif path == "/api/calibrate":
+                self._send(200, hub.calibrate_truck())
             elif path == "/api/config":
                 self._send(200, hub.apply(payload))
             else:

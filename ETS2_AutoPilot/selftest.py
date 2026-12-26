@@ -1198,6 +1198,38 @@ def main():
     ck("道路图找最近加油站:无加油站 -> None", gr2.route_to_gas(0.0, 5.0, 0.0) is None)
 
     print("=" * 78)
+    print("M. 换车一键标定")
+    print("=" * 78)
+    import truckcal
+    st_cal = {
+        "truck.id": "vehicle.mercedes.actros", "truck.brand": "Mercedes-Benz",
+        "truck.name": "Actros",
+        "truck.wheel.position": [[-1.01, 0.503, -1.565], [1.01, 0.503, -1.565],
+                                 [-0.88, 0.503, 1.938], [0.88, 0.503, 1.938]],
+        "truck.wheel.steerable": [True, True, False, False],
+        "truck.wheel.steering": [0.0333, 0.0297, 0.0, 0.0],
+        "truck.effective.steering": 0.283,
+    }
+    ck("轴距推导:前后轴 z 差 3.503m", near(truckcal.derive_wheelbase(st_cal), 3.503, 1e-3),
+       "wb=%s" % truckcal.derive_wheelbase(st_cal))
+    ck("最大转角推导:0.5 输入 0.056 圈 -> 约 0.70rad(40°)", 0.65 < (truckcal.derive_steer_ratio(
+        [(0.283, 0.0315), (0.5, 0.056), (-0.5, -0.056)]) or 0) < 0.75,
+       "r=%s" % truckcal.derive_steer_ratio([(0.283, 0.0315), (0.5, 0.056), (-0.5, -0.056)]))
+    ck("转向样本太小时不推导", truckcal.derive_steer_ratio([(0.01, 0.001)]) is None)
+    d = truckcal.derive(st_cal, [(0.283, 0.0315), (0.5, 0.056)])
+    ck("derive 返回车型信息", d["truck_id"] == "vehicle.mercedes.actros" and d["wheelbase_m"] == 3.503,
+       repr(d))
+    cfg_cal = copy.deepcopy(CFG)
+    cfg_cal["steering"]["wheelbase_m"] = 4.0
+    ch = truckcal.apply_to_config(cfg_cal, d)
+    ck("apply 写回 config 并报告变化",
+       any(p == "steering.wheelbase_m" and abs(v - 3.503) < 1e-3 for p, _o, v in ch)
+       and cfg_cal["steering"]["wheelbase_m"] == 3.503, repr(ch))
+    ch2 = truckcal.apply_to_config(cfg_cal, d)
+    ck("相同值不重复报告变化", ch2 == [], repr(ch2))
+    ck("车轮位置缺失 -> None", truckcal.derive_wheelbase({}) is None)
+
+    print("=" * 78)
     print("通过 %d,失败 %d" % (PASS, FAIL))
     print("ALL PASS" if FAIL == 0 else "SOME FAILED —— 不要上车,先修")
     return 0 if FAIL == 0 else 1
