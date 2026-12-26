@@ -99,6 +99,8 @@ PARAM_LIMITS = {
     "speed.curve_sharp_a_scale": (0.1, 1.0),
     "speed.curve_sharp_brake_scale": (0.1, 1.0),
     "speed.limit_offset_mps": (-10.0, 10.0),
+    "speed.limit_scale": (1.0, 1.3),
+    "speed.limit_scale_min_mps": (5.0, 40.0),
     "speed.kp": (0.01, 2.0),
     "speed.brake_gain": (0.1, 10.0),
     "speed.max_throttle": (0.05, 1.0),

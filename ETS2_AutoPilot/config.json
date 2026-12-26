@@ -100,7 +100,7 @@
     "input_pedal_threshold": 0.15
   },
   "speed": {
-    "cap_mps": 24.4,
+    "cap_mps": 24.5,
     "a_lat_max_mps2": 2.5,
     "curve_window_m": 45.0,
     "curve_lookahead_m": 120.0,
@@ -115,7 +115,9 @@
     "max_throttle": 0.8,
     "max_brake": 1.0,
     "hold_brake": 0.25,
-    "fail_brake": 0.6
+    "fail_brake": 0.6,
+    "limit_scale": 1.1,
+    "limit_scale_min_mps": 19.0
   },
   "traffic_light": {
     "enabled": true,

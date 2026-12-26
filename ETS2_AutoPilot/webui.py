@@ -30,6 +30,7 @@ PARAM_META = [
     ("最高车速", "speed.cap_mps", 3.6, "km/h", "速度"),
     ("横向加速度上限", "speed.a_lat_max_mps2", 1, "m/s²", "速度"),
     ("最大油门", "speed.max_throttle", 1, "0-1", "速度"),
+    ("高速限速系数", "speed.limit_scale", 1, "倍", "速度"),
     ("前视距离基数", "route.lookahead_min_m", 1, "m", "循迹"),
     ("前视速度系数", "route.lookahead_k_s", 1, "s", "循迹"),
     ("偏离容忍", "route.off_route_m", 1, "m", "循迹"),

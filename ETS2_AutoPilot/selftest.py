@@ -267,6 +267,15 @@ def main():
     st_lim0 = state(speed=10.0, limit=0.0)
     r_lim0 = control.plan(st_lim0, pts_straight(), [], [], cfg0)
     ck("导航限速 0(无数据) 不把目标速度压成 0", r_lim0["v_target"] > 1.0, "v=%.1f" % r_lim0["v_target"])
+    # 高速限速可上浮 10%(80->88km/h),市区 50 不上浮
+    r_hw = control.plan(state(speed=15.0, limit=22.222), pts_straight(), [], [], cfg0)
+    ck("高速限速 80 上浮 10% 到 88km/h(受 cap 约束)",
+       r_hw["bind"] == "游戏限速" and abs(r_hw["v_target"] * 3.6 - 88.0) < 0.6,
+       "v=%.1fkm/h bind=%s" % (r_hw["v_target"] * 3.6, r_hw["bind"]))
+    r_city = control.plan(state(speed=5.0, limit=13.889), pts_straight(), [], [], cfg0)
+    ck("市区限速 50 不上浮(保持 50km/h)",
+       r_city["bind"] == "游戏限速" and abs(r_city["v_target"] * 3.6 - 50.0) < 0.3,
+       "v=%.1fkm/h bind=%s" % (r_city["v_target"] * 3.6, r_city["bind"]))
     # 节点衔接处有几米的小反向连接段时,朝向校验应看前方 6m 切线,不能误报方向反了
     stub = [(0.0, 0.0, 100.0), (2.0, -1.0, 99.0), (0.0, -10.0, 90.0),
             (0.0, -40.0, 60.0), (0.0, -70.0, 30.0)]

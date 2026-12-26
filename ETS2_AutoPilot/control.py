@@ -1028,7 +1028,15 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
     nav = state.get("truck.navigation.speed.limit", 0.0)
     if nav is None or nav <= 0.0:
         nav = INF
-    v_nav = nav + S["limit_offset_mps"] if nav != INF else INF
+    if nav != INF:
+        # 高速限速可按 limit_scale 上浮(默认 1.1,即 80->88km/h),只对 >= limit_scale_min_mps
+        # 的限速生效(市区 50/60 不超速),最终仍受 cap_mps 硬上限约束。
+        nav_eff = nav
+        if nav >= float(S.get("limit_scale_min_mps", 19.0)):
+            nav_eff = nav * float(S.get("limit_scale", 1.0))
+        v_nav = nav_eff + S["limit_offset_mps"]
+    else:
+        v_nav = INF
     v_free = min(v_free, v_nav)
     v_light, why_light = light_speed_limit(sems, x, z, heading, cfg["traffic_light"])
     arriving_now = remaining < R["arrive_m"]

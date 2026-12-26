@@ -142,6 +142,16 @@ def main():
             if nl == 0 or nr == 0:
                 # 单行路:只有一侧有车道,取实测最右簇(带符号)
                 val = round(max(cl, key=lambda c: c[0])[0], 3)
+                # "exit one lane" 模板(如 ger17 hw2 exit one lane / ger18 hw3 exit one lane /
+                # balt8 hw5 exit one lane):最右车道是出口/汇入车道,不是主行车道。实测
+                # 主路(prefab turn)接在它左边一条车道(ger17: -2.25→ger13、+2.25→ger2 出口),
+                # 若按最右车道走,高速右侧有汇入口时车会拐进汇入车道再拐回来。
+                # 车道数 >=3(至少 2 条主行车道 + 1 条出口/汇入)时取右侧主行车道 = 最右 - 4.5m;
+                # 单车道匝道(R1)和 R2 模板(出口道不明确)不改。
+                side_n = nr if side == "fwd" else nl
+                name = (lk.get("name") or "").lower()
+                if "exit one lane" in name and side_n >= 3:
+                    val = round(val - 4.5, 3)
             elif nl == nr:
                 # 双向对称:两侧对称,取绝对值最大簇
                 val = round(max(abs(c[0]) for c in cl), 3)
