@@ -154,6 +154,7 @@ class Runner:
         self._curves = curves      # {(uidA,uidB): [(x,z),...]} 弯曲道路中心线样条
         self._lane_counts = lane_counts   # {(uidA,uidB): (nr,nl)} 超车用
         self._gas_router = None
+        self._gas_list = None             # 加油站 POI 坐标列表
         self._refuel = False              # 低油量找加油站模式
         self._refuel_route = None         # 找加油站时的路线(替代游戏导航路线)
         self._refuel_info = None          # {cost_m, gas, target}
@@ -299,14 +300,21 @@ class Runner:
                 if self._tt.set_axis(a, v):
                     self._last[a] = v
 
-    def _maybe_refuel(self, state, ego, cfg):
-        """低油量自动找最近加油站。-> 路线列表(替换游戏路线)或 None。
+    def _maybe_refuel(self, state, ego, cfg, game_pts):
+        """低油量自动找**当前任务路线前方**的最近加油站。-> 稠密路线点列表 或 None。
 
-        进入条件见 refuel.should_refuel();进入后在道路图上有向 Dijkstra 找最近的
-        可达加油站,用它的路径当参考路线开过去;油量恢复(refuel.refueled)或找到
-        加油站后自动退出。找不到可达加油站时返回 None(按原导航继续,并记日志)。"""
+        只在任务路线还没走的部分(route_pts[j:])上找离路线横向 <= max_lat_m 的加油站,
+        沿原路线开过去,不绕路、不掉头;到终点都没有就返回 None(按原路线继续)。
+        进入条件见 refuel.should_refuel();油量恢复(refuel.refueled)后自动退出。"""
         rc = cfg.get("refuel") or {}
-        if not rc.get("enabled", True) or state is None or ego is None:
+        if not rc.get("enabled", True):
+            if self._refuel:
+                self._refuel = False
+                self._refuel_route = None
+                self._refuel_info = None
+                self.log("低油量自动找加油站已在参数里关闭,回到原导航路线")
+            return None
+        if state is None or ego is None or not game_pts:
             return None
         fuel_l = state.get("truck.fuel.amount")
         cap_l = state.get("truck.fuel.capacity")
@@ -319,33 +327,49 @@ class Runner:
         want = self._refuel or refuel_mod.should_refuel(fuel_l, cap_l, range_km, rc)
         if not want:
             return None
-        if self._gas_router is None:
+        if self._gas_list is None:
             self._build_gas_router(cfg)
-        if self._gas_router is None:
+        if not self._gas_list:
             return None
         now = time.time()
         if self._refuel_route is not None and now < self._refuel_next:
             return self._refuel_route
-        res = self._gas_router.route_to_gas(ego[0], ego[1], ego[2],
-                                             float(rc.get("max_cost_m", 20000.0)))
+        # 找当前任务路线上的位置
+        j, _t, _px, _pz, _off, _rem = control.project_on_route(
+            game_pts, ego[0], ego[1], len(game_pts))
+        found = refuel_mod.find_gas_on_route(
+            game_pts, self._gas_list, j,
+            max_lat_m=float(rc.get("route_lat_m", 60.0)),
+            max_cost_m=float(rc.get("max_cost_m", 20000.0)))
         self._refuel_next = now + float(rc.get("replan_s", 3.0))
-        if res is None:
+        if found is None:
             if not self._refuel:
-                self.log("低油量,但道路图上找不到可达的加油站,按原路线继续(请手动找加油站)")
+                self.log("低油量,但任务路线前方 %.0fkm 内没有顺路的加油站,按原路线继续"
+                         % (float(rc.get("max_cost_m", 20000.0)) / 1000.0))
             self._refuel = True
             self._refuel_route = None
             self._refuel_info = None
             return None
-        rroute = refuel_mod.build_refuel_route(res, self._table)
-        if len(rroute) < 2:
-            return None
+        # 用任务路线从车到加油站的那一段作为改道路线,末尾补上加油站 POI 点
+        k_gas = found["idx"]
+        seg = [(p[0], p[1]) for p in game_pts[j:k_gas + 1]]
+        if not seg:
+            seg = [(ego[0], ego[1])]
+        seg.append((found["gas"][0], found["gas"][1]))
+        cum = [0.0]
+        for k in range(1, len(seg)):
+            cum.append(cum[-1] + math.hypot(seg[k][0] - seg[k - 1][0],
+                                             seg[k][1] - seg[k - 1][1]))
+        total = cum[-1]
+        rroute = [(seg[k][0], seg[k][1], total - cum[k]) for k in range(len(seg))]
         if not self._refuel:
-            self.log("低油量:自动改道去最近加油站(%.1fkm,剩余续航%s)"
-                     % (res["cost_m"] / 1000.0,
+            self.log("低油量:任务路线前方 %.1fkm 有加油站(横向%.0fm),顺路去加油(续航%s)"
+                     % (found["ahead_m"] / 1000.0, found["lat_m"],
                         ("%.0fkm" % range_km) if range_km is not None else "未知"))
             self._refuel = True
         self._refuel_route = rroute
-        self._refuel_info = res
+        self._refuel_info = {"cost_m": found["ahead_m"], "gas": found["gas"],
+                             "lat_m": found["lat_m"]}
         return rroute
 
     def _build_gas_router(self, cfg):
@@ -359,15 +383,9 @@ class Runner:
                     return _json.load(f)
             except (OSError, ValueError):
                 return None
-        gas_list = _load(mp.get("gas_file", "map_gas.json"))
-        meta = _load(mp.get("lanes_meta_file", "map_lanes_meta.json"))
-        if not gas_list or self._lanes is None:
-            return
-        try:
-            self._gas_router = refuel_mod.GasRouter(
-                self._table, self._lanes, meta or {}, self._turns, self._curves, gas_list)
-        except Exception:
-            self._gas_router = None
+        self._gas_list = _load(mp.get("gas_file", "map_gas.json"))
+        if self._gas_list is not None and not isinstance(self._gas_list, list):
+            self._gas_list = None
 
     def _view(self, state, pts, sems, vehs):
         """给 GUI 俯视图准备车体系坐标 (lon 前, lat 右)。"""
@@ -466,10 +484,12 @@ class Runner:
             place0 = state.get("truck.world.placement") if state else None
             ego = (place0[0], place0[2], place0[3]) if place0 and len(place0) >= 4 else None
             route_raw = self._rd.route()
-            # 低油量找加油站:路线临时替换成去最近加油站的道路图路径
-            refuel_route = self._maybe_refuel(state, ego, cfg)
-            if refuel_route:
-                route_raw = refuel_route
+            game_pts = io.route_points(route_raw, self._table, lanes=self._lanes,
+                                       fallback_offset=cfg["route"].get("lane_offset_m", 0.0),
+                                       adj=self._adj, ego=ego, turns=self._turns,
+                                       curves=self._curves)
+            # 低油量找加油站:只在当前任务路线前方找顺路加油站,用路线到加油站的一段
+            refuel_route = self._maybe_refuel(state, ego, cfg, game_pts)
             # 路线变了(改导航/改道):上一拍的投影段号 prev_j 对新路线无意义,
             # 不清会越界(实测短路线 36 项时 prev_j=1097 导致 project_on_route 崩溃)
             try:
@@ -481,14 +501,7 @@ class Runner:
             if _rt_sig != getattr(self, "_rt_sig", None):
                 self._rt_sig = _rt_sig
                 self._route_j = None
-            pts = io.route_points(route_raw, self._table, lanes=self._lanes,
-                                  fallback_offset=cfg["route"].get("lane_offset_m", 0.0),
-                                  adj=self._adj, ego=ego, turns=self._turns,
-                                  curves=self._curves)
-            if refuel_route and ego is not None:
-                # 改道路线的首节点是车附近的路网节点,可能落后/侧偏几十米:
-                # 裁到车的投影点开始,避免"偏离路线"误判
-                pts = refuel_mod.trim_route_to_ego(pts, ego[0], ego[1])
+            pts = refuel_route if refuel_route else game_pts
             sems = self._rd.sems()
             vehs = self._rd.traffic()
 

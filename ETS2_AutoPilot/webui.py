@@ -52,6 +52,9 @@ PARAM_META = [
     ("超车速度门槛", "overtake.min_speed_mps", 3.6, "km/h", "挂车/超车"),
     ("超车变道长度", "overtake.lane_change_len_m", 1, "m", "挂车/超车"),
     ("超车后侧净距", "overtake.clear_behind_m", 1, "m", "挂车/超车"),
+    ("低油量自动找加油站", "refuel.enabled", 1, "开/关", "加油"),
+    ("加油顺路横向上限", "refuel.route_lat_m", 1, "m", "加油"),
+    ("加油最远距离", "refuel.max_cost_m", 1000, "km", "加油"),
 ]
 ALLOWED = {p for _n, p, _m, _u, _g in PARAM_META}
 
@@ -146,6 +149,11 @@ class Hub:
                     continue
                 # 界面用显示单位(km/h 等),这里换算回 config 原始单位再校验
                 mul = next((m for _n, p, m, _u, _g in PARAM_META if p == dotted), 1)
+                if dotted == "refuel.enabled":
+                    v = bool(raw) and str(raw).lower() not in ("0", "false", "off", "no", "")
+                    cfg_set(self.cfg, dotted, v)
+                    changed += 1
+                    continue
                 try:
                     v = float(raw) / mul
                 except (TypeError, ValueError, ZeroDivisionError):
@@ -168,9 +176,20 @@ class Hub:
             return {"changed": changed, "rejected": rejected}
 
     def meta(self):
-        return [{"name": n, "path": p, "mul": m, "unit": u, "group": g,
-                 "value": cfg_get(self.cfg, p) * m}
-                for n, p, m, u, g in PARAM_META]
+        out = []
+        for n, p, m, u, g in PARAM_META:
+            val = cfg_get(self.cfg, p)
+            if p == "refuel.enabled":
+                out.append({"name": n, "path": p, "mul": 1, "unit": u, "group": g,
+                            "value": bool(val), "bool": True})
+            elif p == "refuel.max_cost_m":
+                # config 里是米,界面按 km 显示和编辑
+                out.append({"name": n, "path": p, "mul": 1000, "unit": u, "group": g,
+                            "value": float(val) / 1000.0})
+            else:
+                out.append({"name": n, "path": p, "mul": m, "unit": u, "group": g,
+                            "value": val * m})
+        return out
 
     def calibrate_truck(self, seconds=2.5):
         """换车后一键标定:读当前车辆遥测推导轴距 / 最大前轮转角并写回 config.json。
@@ -519,7 +538,8 @@ let META = [], lastLog = 0, alive = true;
 const PILL = {link:['TruckTel','plug-connected'],route:['路线','route'],
               sems:['红绿灯','traffic-lights'],traffic:['车流','truck'],map:['地图','map-2']};
 const GICON = {'速度':'gauge','循迹':'route','转向':'steering-wheel',
-               '跟车':'truck','红绿灯':'traffic-lights','挂车/超车':'truck-delivery'};
+               '跟车':'truck','红绿灯':'traffic-lights','挂车/超车':'truck-delivery',
+               '加油':'gas-station'};
 const VMAX = 100;                       // 表盘满量程 km/h
 const svg = (n,cls) => `<svg class="ic ${cls||''}"><use href="#i-${n}"/></svg>`;
 const clamp01 = v => Math.max(0, Math.min(1, v));
@@ -558,9 +578,13 @@ function buildParams(){
   META.forEach(m => (groups[m.group] = groups[m.group] || []).push(m));
   $('#params').innerHTML = Object.entries(groups).map(([g, items]) =>
     `<div class="pgroup"><div class="t">${svg(GICON[g]||'adjustments')}${g}</div>` + items.map(m =>
-      `<div class="prow"><label>${m.name}</label>
-       <input data-path="${m.path}" data-mul="${m.mul}" value="${(+m.value).toPrecision(4)*1}">
-       <span class="u">${m.unit}</span></div>`).join('') + '</div>').join('');
+      m.bool
+        ? `<div class="prow"><label>${m.name}</label>
+           <input type="checkbox" data-path="${m.path}" data-bool="1" ${m.value?'checked':''} style="width:18px;height:18px">
+           <span class="u">${m.value?'开':'关'}</span></div>`
+        : `<div class="prow"><label>${m.name}</label>
+           <input data-path="${m.path}" data-mul="${m.mul}" value="${(+m.value).toPrecision(4)*1}">
+           <span class="u">${m.unit}</span></div>`).join('') + '</div>').join('');
 }
 
 function rows(s){
@@ -815,6 +839,7 @@ $('#calibrate').onclick = async () => {
 $('#apply').onclick = async () => {
   const updates = {};
   document.querySelectorAll('#params input').forEach(i => {
+    if(i.dataset.bool){ updates[i.dataset.path] = i.checked; return; }
     updates[i.dataset.path] = parseFloat(i.value);   // 送显示值,服务端换算+校验
   });
   const r = await api('/api/config', updates);

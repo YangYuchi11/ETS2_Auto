@@ -77,6 +77,7 @@ PARAM_LIMITS = {
     "route.arrive_decel_mps2": (0.2, 6.0),
     "refuel.fuel_fraction": (0.01, 0.9),
     "refuel.range_km": (10.0, 800.0),
+    "refuel.route_lat_m": (5.0, 200.0),
     "refuel.max_cost_m": (100.0, 100000.0),
     "refuel.replan_s": (0.5, 60.0),
     "route.approach_max_m": (10.0, 1000.0),

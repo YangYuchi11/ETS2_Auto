@@ -1176,6 +1176,13 @@ def main():
        refuel.refueled(300.0, 600.0, 700.0, RC) is True)
     ck("油量恢复:50/600 -> 120/600 仍在找",
        refuel.refueled(120.0, 600.0, 100.0, RC) is False)
+    # 油量比例低但续航很远(119L/600 但续航 270km):触发后不能立刻"已恢复",否则每拍横跳
+    ck("油量恢复对偶:119L/600 续航270km 触发后不立刻退出",
+       refuel.should_refuel(119.5, 600.0, 270.0, RC) is True
+       and refuel.refueled(119.5, 600.0, 270.0, RC) is False)
+    ck("油量恢复对偶:300L 续航700km 两项都恢复才退出",
+       refuel.should_refuel(300.0, 600.0, 700.0, RC) is False
+       and refuel.refueled(300.0, 600.0, 700.0, RC) is True)
 
     # 小图:1-2-3-4 一条直路,3 号节点上有加油站
     nodes = {1: (0.0, 0.0, 0.0), 2: (0.0, 0.0, -100.0), 3: (0.0, 0.0, -200.0), 4: (0.0, 0.0, -300.0)}
@@ -1196,6 +1203,24 @@ def main():
     # 没有加油站 -> None
     gr2 = refuel.GasRouter(nodes, lanes, meta, {}, {}, [])
     ck("道路图找最近加油站:无加油站 -> None", gr2.route_to_gas(0.0, 5.0, 0.0) is None)
+
+    # 沿任务路线找顺路加油站:只在未走部分找、横向太远不算、终点前没有就 None
+    rpts = [(0.0, -float(i), 500.0 - i) for i in range(100)]     # 直路 100m,朝北
+    glist = [(30.0, -50.0), (3.0, -70.0), (80.0, -20.0)]
+    f = refuel.find_gas_on_route(rpts, glist, 0, max_lat_m=20.0)
+    ck("路线顺路找加油站:取前方最近且在横向上限内的",
+       f is not None and abs(f["ahead_m"] - 70.0) < 2.0 and abs(f["lat_m"] - 3.0) < 0.2,
+       repr(f and {k: round(v, 1) if isinstance(v, float) else v for k, v in f.items()}))
+    f2 = refuel.find_gas_on_route(rpts, glist, 80, max_lat_m=20.0)
+    ck("路线顺路找加油站:已经走过的加油站不再考虑", f2 is None, repr(f2))
+    f3 = refuel.find_gas_on_route(rpts, glist, 0, max_lat_m=2.0)
+    ck("路线顺路找加油站:横向超过上限 -> None", f3 is None, repr(f3))
+    f4 = refuel.find_gas_on_route(rpts, glist, 0, max_lat_m=20.0, max_cost_m=50.0)
+    ck("路线顺路找加油站:超过最远距离 -> None", f4 is None, repr(f4))
+    f5 = refuel.find_gas_on_route(rpts, [(3.0, 20.0)], 0, max_lat_m=20.0)
+    ck("路线顺路找加油站:车身后的加油站不算", f5 is None, repr(f5))
+    f6 = refuel.find_gas_on_route(rpts, [], 0, max_lat_m=20.0)
+    ck("路线顺路找加油站:没有加油站 -> None", f6 is None, repr(f6))
 
     print("=" * 78)
     print("M. 换车一键标定")

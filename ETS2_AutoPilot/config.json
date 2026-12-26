@@ -38,12 +38,13 @@
     "arrive_decel_mps2": 1.5
   },
   "refuel": {
-    "_comment": "低油量自动找最近加油站:油量比例 <= fuel_fraction 或剩余续航 <= range_km 时,在道路图上找最近可达加油站并改道过去;油量恢复到阈值以上自动退出。找不到可达加油站则按原路线继续。",
+    "_comment": "低油量自动找加油站:油量比例 <= fuel_fraction 或剩余续航 <= range_km 时,只在当前任务路线还没走的部分找离路线横向 <= route_lat_m 的最近加油站,沿原路线顺路开过去(不绕路不掉头);路线前方 max_cost_m 内没有就不找、按原路线继续;油量恢复后自动退出。",
     "enabled": true,
     "fuel_fraction": 0.2,
     "range_km": 120.0,
     "max_cost_m": 20000.0,
-    "replan_s": 3.0
+    "replan_s": 3.0,
+    "route_lat_m": 40.0
   },
   "steering": {
     "wheelbase_m": 4.0,

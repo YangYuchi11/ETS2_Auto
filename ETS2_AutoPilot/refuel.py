@@ -40,18 +40,25 @@ def should_refuel(fuel_l, cap_l, range_km, cfg):
 
 
 def refueled(fuel_l, cap_l, range_km, cfg):
-    """油量已恢复到阈值以上 -> 退出找加油站模式。"""
+    """油量已恢复到阈值以上 -> 退出找加油站模式。
+
+    必须与 should_refuel 对偶:should 是"续航 <= range_km 或 油量比例 <= fuel_fraction"
+    任一满足就触发;退出必须**两项都恢复**(带迟滞),否则像油量 119/600、续航 270km
+    这种"比例低但续航远"的状态会在触发/退出之间每拍反复横跳(实测日志刷屏、
+    路线在导航和加油站之间来回切换)。"""
     if fuel_l is None:
         return False
     try:
         fuel_l = float(fuel_l)
     except (TypeError, ValueError):
         return False
-    if cap_l and fuel_l / float(cap_l) > float(cfg.get("fuel_fraction", 0.2)) + 0.08:
-        return True
-    if range_km is not None and float(range_km) > float(cfg.get("range_km", 120.0)) * 1.25:
-        return True
-    return False
+    frac_ok = True
+    if cap_l:
+        frac_ok = fuel_l / float(cap_l) > float(cfg.get("fuel_fraction", 0.2)) + 0.08
+    range_ok = True
+    if range_km is not None and float(range_km) >= 0.0:
+        range_ok = float(range_km) > float(cfg.get("range_km", 120.0)) * 1.25
+    return frac_ok and range_ok
 
 
 class GasRouter:
@@ -215,6 +222,66 @@ class GasRouter:
         path.reverse()
         gx, gz, gd = self._gas_at[goal]
         return {"path": path, "cost_m": dist[goal], "gas": (gx, gz), "gas_poi_dist_m": gd}
+
+
+def find_gas_on_route(route_pts, gas_list, start_idx, max_lat_m=60.0,
+                      max_cost_m=20000.0):
+    """在当前任务路线**还没走的部分**(route_pts[start_idx:])上找最近的加油站。
+
+    只认离路线横向 <= max_lat_m 的(服务区/路边加油站),而且必须真的在路线
+    前方(沿路线弧长 > 0);到终点都没有就返回 None —— 不绕路、不冒险掉头。
+    route_pts: [(x, z, ...), ...] 稠密路线;gas_list: [[x, z], ...]。
+    -> dict(gas=(gx, gz), ahead_m, lat_m, idx) 或 None。
+    """
+    n = len(route_pts)
+    s = max(0, min(int(start_idx), n - 1))
+    if n - s < 2 or not gas_list:
+        return None
+    cum = [0.0] * (n - s)
+    for k in range(1, n - s):
+        cum[k] = cum[k - 1] + math.hypot(route_pts[s + k][0] - route_pts[s + k - 1][0],
+                                          route_pts[s + k][1] - route_pts[s + k - 1][1])
+    # 路线点按 150m 网格建索引,避免 1600 个加油站 × 1000 个路线点全量扫描
+    cell = 150.0
+    grid = collections.defaultdict(list)
+    for k in range(s, n):
+        px, pz = route_pts[k][0], route_pts[k][1]
+        grid[(int(px // cell), int(pz // cell))].append(k)
+    best = None
+    for gx, gz in gas_list:
+        gx, gz = float(gx), float(gz)
+        cx, cz = int(gx // cell), int(gz // cell)
+        cand = []
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                cand.extend(grid.get((cx + dx, cz + dz), ()))
+        if not cand:
+            continue
+        # 用候选点相邻线段精算横向距离与弧长位置
+        for k in cand:
+            for j in (k - 1, k):
+                if j < s or j >= n - 1:
+                    continue
+                ax, az = route_pts[j][0], route_pts[j][1]
+                bx, bz = route_pts[j + 1][0], route_pts[j + 1][1]
+                dx, dz = bx - ax, bz - az
+                L2 = dx * dx + dz * dz
+                if L2 < 1e-12:
+                    continue
+                t = ((gx - ax) * dx + (gz - az) * dz) / L2
+                # 只接受垂足落在线段内(或非常接近端点)的情况:否则会把离得远的
+                # 线段端点当成"横向距离",误选前方更近但根本不顺路的加油站
+                if t < -0.02 or t > 1.02:
+                    continue
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                qx, qz = ax + t * dx, az + t * dz
+                lat = math.hypot(gx - qx, gz - qz)
+                ahead = cum[j - s] + t * math.sqrt(L2)
+                if lat <= max_lat_m and ahead > 0.0 and ahead <= max_cost_m:
+                    if best is None or ahead < best["ahead_m"]:
+                        best = {"gas": (gx, gz), "ahead_m": ahead, "lat_m": lat,
+                                "idx": j, "qx": qx, "qz": qz}
+    return best
 
 
 def build_refuel_route(result, nodes):
