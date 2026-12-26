@@ -87,13 +87,19 @@ def derive(state, steer_samples=None):
 
 
 def apply_to_config(cfg, d):
-    """把推导值写进 cfg 的 steering 段(仅当通过参数校验)。-> [(path, old, new), ...]"""
+    """把推导值写进 cfg 的 steering 段(仅当通过参数校验)。-> [(path, old, new), ...]
+
+    注意:纯跟踪的转向增益是 wheelbase_m / max_steer_rad 的比值,两个参数必须**成对**更新。
+    只改轴距、不改最大转角会让转向增益变小 → 弯道推头(2026-12-26 实测:只把 4.0 改成 3.502
+    后,隧道 R≈300m 左弯里车向外偏 5m 撞上右墙)。所以只有在 max_steer_rad 也测到样本时
+    才一起写入;测不到转角就只报告推导值、不改 config。"""
     changes = []
-    for key, path in (("wheelbase_m", "steering.wheelbase_m"),
-                      ("max_steer_rad", "steering.max_steer_rad")):
-        v = d.get(key)
-        if v is None:
-            continue
+    wb = d.get("wheelbase_m")
+    ms = d.get("max_steer_rad")
+    if wb is None or ms is None:
+        return changes
+    for key, path, v in (("wheelbase_m", "steering.wheelbase_m", wb),
+                         ("max_steer_rad", "steering.max_steer_rad", ms)):
         why = _io.check_param(path, v)
         if why:
             continue

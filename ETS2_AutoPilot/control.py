@@ -31,15 +31,16 @@ def nearest_index(pts, x, z, limit):
     return best, math.sqrt(best_d2)
 
 
-def project_on_route(pts, x, z, limit):
-    """把车投影到折线的前 limit 个点组成的各线段上。
+def project_on_route(pts, x, z, limit, start=0):
+    """把车投影到折线 [start, limit) 的点组成的各线段上。
     -> (seg_j, t, proj_x, proj_z, off_m, remaining_m)
 
     必须按**线段**算偏离,不能按最近节点算:ETS2LA 导出的路线节点很稀
     (实测相邻节点 35~95m,中间没有点),车走到两节点中间时离最近节点
     可达 30~60m,会误报"偏离路线"刹停。
-    """
+    start: 从第几个线段开始搜(进度窗口,避免路线自重叠时吸到后面的重复段)。"""
     n = min(len(pts), limit)
+    s = max(0, min(int(start), n - 1))
     if n < 1:
         return 0, 0.0, x, z, INF, 0.0
     if n < 2:
@@ -47,7 +48,7 @@ def project_on_route(pts, x, z, limit):
         return 0, 0.0, p[0], p[1], math.hypot(p[0] - x, p[1] - z), \
             p[2] if len(p) > 2 else 0.0
     best = None
-    for j in range(n - 1):
+    for j in range(s, n - 1):
         ax, az = pts[j][0], pts[j][1]
         bx, bz = pts[j + 1][0], pts[j + 1][1]
         dx, dz = bx - ax, bz - az
@@ -859,7 +860,8 @@ def _trailer_params(cfg, state):
             tr[0]["heading"])
 
 
-def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, dt=None):
+def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, dt=None,
+         prev_j=None):
     """-> dict(steer, throttle, brake, tag, v_target, bind, off_m, remaining_m, lead_gap_m,
               trailer, hitch_deg, overtake)。
     异常工况一律进入 failsafe(刹停),不是全松。
@@ -891,7 +893,16 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
     pts, approach_off = align_route_to_ego(pts, x, z, heading, R)
     # 稠密轨迹点数远多于节点数(1 个节点间段 ≈ 5~12 点),固定只搜前 search_near 个点会在
     # 路线后半段搜不到自己 → 误报偏离。这里全量搜索(mppi 也用投影后的短切片)。
+    # 路线自重叠(园区/公司院内回环)时全量取最近会吸到后面的重复段 → 原地绕圈:
+    # 给了 prev_j(上一拍投影段号)时优先在 [prev_j-2, prev_j+window] 的进度窗口里搜,
+    # 窗口内找不到(偏离窗口内所有点 > off_route_m)才回退全量搜索。
     j, t, projx, projz, off, remaining = project_on_route(pts, x, z, len(pts))
+    if prev_j is not None and prev_j >= 0:
+        win = int(R.get("project_window", 80))
+        jw, tw, pxw, pzw, offw, remw = project_on_route(
+            pts, x, z, min(len(pts), prev_j + win + 1), start=max(0, prev_j - 2))
+        if offw <= R["off_route_m"] and (offw <= off + 1.0 or off > R["off_route_m"]):
+            j, t, projx, projz, off, remaining = jw, tw, pxw, pzw, offw, remw
     if approach_off is not None:
         off = approach_off
     at_end = (remaining <= 1e-6 and j >= len(pts) - 2) or \
@@ -1105,4 +1116,5 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
             "trailer": has_trailer, "hitch_deg": hitch_deg,
             "trailer_cut_m": trailer_cut_m, "trailer_shift_m": trailer_shift_m,
             "overtake": (ov_label or ("待命" if oc_on else "")),
-            "overtake_why": ("" if ov_label else (overtake.why if oc_on else ""))}
+            "overtake_why": ("" if ov_label else (overtake.why if oc_on else "")),
+            "route_j": j}

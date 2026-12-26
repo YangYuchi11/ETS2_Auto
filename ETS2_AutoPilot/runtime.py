@@ -158,6 +158,7 @@ class Runner:
         self._refuel_route = None         # 找加油站时的路线(替代游戏导航路线)
         self._refuel_info = None          # {cost_m, gas, target}
         self._refuel_next = 0.0
+        self._route_j = None              # 上一拍投影段号(进度窗口,防自重叠绕圈)
         self._overtake = control.Overtake()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -540,7 +541,9 @@ class Runner:
                 plan_state.pop("truck.navigation.distance", None)
                 plan_state["truck.navigation.speed.limit"] = 0.0
             r = control.plan(plan_state, pts, sems, vehs, cfg, mppi=self._mppi,
-                             overtake=self._overtake, lanes=lanes_info, dt=dt_tick)
+                             overtake=self._overtake, lanes=lanes_info, dt=dt_tick,
+                             prev_j=self._route_j)
+            self._route_j = r.get("route_j", self._route_j)
             if self._refuel and refuel_route and self._refuel_info:
                 r["tag"] = (r["tag"] + " | 去加油站 %.1fkm" % (self._refuel_info["cost_m"] / 1000.0))
             # 因离路线太远被安全停车时,日志里明确提示用户怎么恢复(每 15 秒最多一次)

@@ -196,6 +196,11 @@ class Hub:
         if d["wheelbase_m"] is None:
             return {"ok": False, "error": "读不到车轮位置(需要 TruckTel 遥测 truck.wheel.position)"}
         changes = truckcal.apply_to_config(self.cfg, d)
+        note = None
+        if d.get("max_steer_rad") is None:
+            note = ("已测到轴距 %.3fm,但没采到打方向样本(最大转角未知);"
+                    "为避免转向增益失真,本次不改 config。请在行驶中打一下方向再点标定"
+                    % d["wheelbase_m"])
         if changes:
             with open(CFG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.cfg, f, ensure_ascii=False, indent=2)
@@ -205,7 +210,7 @@ class Hub:
                     self.runner.log("换车标定:%s %s -> %s" % (
                         path, ("%.3f" % old) if old is not None else "无", "%.3f" % new))
         return {"ok": True, "derived": d, "changes": [
-            {"path": p, "old": o, "new": v} for p, o, v in changes]}
+            {"path": p, "old": o, "new": v} for p, o, v in changes], "note": note}
 
 
 PAGE = r"""<!doctype html>
@@ -800,7 +805,7 @@ $('#calibrate').onclick = async () => {
       const d = r.derived || {};
       const msg = ch.length
         ? ('已更新:' + ch.map(c => c.path.split('.').pop() + ' ' + (+c.new).toFixed(3)).join(' , '))
-        : ('已是最新:轴距 ' + (+d.wheelbase_m).toFixed(3) + 'm' + (d.max_steer_rad!=null ? ' , 转角 ' + (+d.max_steer_rad).toFixed(3) + 'rad' : ''));
+        : (r.note || ('已是最新:轴距 ' + (+d.wheelbase_m).toFixed(3) + 'm' + (d.max_steer_rad!=null ? ' , 转角 ' + (+d.max_steer_rad).toFixed(3) + 'rad' : '')));
       b.innerHTML = svg('steering-wheel') + msg;
       META = (await api('/api/meta')).meta; buildParams();
     }

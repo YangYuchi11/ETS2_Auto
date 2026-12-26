@@ -1221,12 +1221,22 @@ def main():
        repr(d))
     cfg_cal = copy.deepcopy(CFG)
     cfg_cal["steering"]["wheelbase_m"] = 4.0
-    ch = truckcal.apply_to_config(cfg_cal, d)
-    ck("apply 写回 config 并报告变化",
+    cfg_cal["steering"]["max_steer_rad"] = 0.6
+    d_both = dict(d, max_steer_rad=0.65)
+    ch = truckcal.apply_to_config(cfg_cal, d_both)
+    ck("apply 成对写回轴距与转角并报告变化",
        any(p == "steering.wheelbase_m" and abs(v - 3.503) < 1e-3 for p, _o, v in ch)
-       and cfg_cal["steering"]["wheelbase_m"] == 3.503, repr(ch))
-    ch2 = truckcal.apply_to_config(cfg_cal, d)
+       and any(p == "steering.max_steer_rad" and abs(v - 0.65) < 1e-3 for p, _o, v in ch)
+       and cfg_cal["steering"]["wheelbase_m"] == 3.503 and cfg_cal["steering"]["max_steer_rad"] == 0.65,
+       repr(ch))
+    ch2 = truckcal.apply_to_config(cfg_cal, d_both)
     ck("相同值不重复报告变化", ch2 == [], repr(ch2))
+    # 只测到轴距、没测到最大转角 -> 不改 config(否则转向增益 wheelbase/max_steer 变小,弯道推头撞墙)
+    cfg_one = copy.deepcopy(CFG)
+    cfg_one["steering"]["wheelbase_m"] = 4.0
+    ch3 = truckcal.apply_to_config(cfg_one, dict(d, max_steer_rad=None))
+    ck("只测到轴距不改 config(防止转向增益失真)", ch3 == [] and cfg_one["steering"]["wheelbase_m"] == 4.0,
+       repr(ch3))
     ck("车轮位置缺失 -> None", truckcal.derive_wheelbase({}) is None)
 
     print("=" * 78)
