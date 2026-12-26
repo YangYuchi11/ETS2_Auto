@@ -285,14 +285,29 @@ def light_speed_limit(sems, x, z, heading, cfg):
 
 
 # ------------------------------ 跟车 ------------------------------
-def follow_speed_limit(traffic, x, z, heading, speed, cfg, lane_offset=0.0):
+def _same_level(ego_y, p, cfg):
+    """高度过滤:高架桥/立交/下穿道上,平面 (x,z) 重合但高度差几米的车不是同一层,
+    不能当本车道前车(实测在桥上被桥下 7.6m 的车误判成前车,停着不走)。
+    任一方没有 y 数据时不过滤;高差 <= cfg.level_tol_m 视为同层。"""
+    if ego_y is None:
+        return True
+    py = p.get("y")
+    if py is None:
+        return True
+    try:
+        return abs(float(py) - float(ego_y)) <= float(cfg.get("level_tol_m", 3.0))
+    except (TypeError, ValueError):
+        return True
+
+
+def follow_speed_limit(traffic, x, z, heading, speed, cfg, lane_offset=0.0, ego_y=None):
     """-> (限速 m/s 或 INF, 说明, 净间距 m 或 None)。
 
     车头与它的每个挂车都当作独立矩形逐个算,**取最靠后的那个后保险杠**。
     否则前方是"牵引车+挂车"时,只算车头会把净间距高估一整个挂车长度。
     lane_offset: 本车所处车道的中心在车体系里的横向位置(右为正)。默认 0;
     超车时由 plan 传入目标车道相对车体的位置,避免把原车道的慢车当成前车。
-    """
+    ego_y: 本车高度(游戏 Y 轴),用于过滤高架桥下/上层的车。"""
     if not cfg["enabled"]:
         return INF, None, None
     ofx, ofz = heading_forward_xz(heading)
@@ -301,6 +316,8 @@ def follow_speed_limit(traffic, x, z, heading, speed, cfg, lane_offset=0.0):
     for t in traffic:
         parts = [t] + list(t.get("trailers") or ())
         for p in parts:
+            if not _same_level(ego_y, p, cfg):
+                continue
             lon, lat = to_ego(x, z, heading, p["x"], p["z"])
             if lon <= 0.0 or lon > cfg["horizon_m"]:
                 continue
@@ -340,7 +357,7 @@ def _follow_target(lead, lead_gap, speed, cfg):
     return v, why, lead_gap
 
 
-def follow_speed_limit_route(traffic, pts, i, speed, cfg, lane_offset=0.0):
+def follow_speed_limit_route(traffic, pts, i, speed, cfg, lane_offset=0.0, ego_y=None):
     """沿参考路线投影的跟车探测 -> (限速 m/s 或 INF, 说明, 净间距 m 或 None)。
 
     车体系矩形(lon/lat)在弯道/出口匝道上会把前方弯过去之后的车判成"旁车道",
@@ -368,6 +385,8 @@ def follow_speed_limit_route(traffic, pts, i, speed, cfg, lane_offset=0.0):
     for t in traffic:
         parts = [t] + list(t.get("trailers") or ())
         for p in parts:
+            if not _same_level(ego_y, p, cfg):
+                continue
             px, pz = p["x"], p["z"]
             bd, balong, btx, btz = INF, 0.0, 0.0, 0.0
             for k in range(len(sub) - 1):
@@ -402,7 +421,7 @@ def follow_speed_limit_route(traffic, pts, i, speed, cfg, lane_offset=0.0):
     return _follow_target(lead, lead_gap, speed, cfg)
 
 
-def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0):
+def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0, ego_y=None):
     """-> (前车 dict 或 None, 净间距)。超车判定用:看本车道最近同向前车。"""
     if not traffic:
         return None, None
@@ -412,6 +431,8 @@ def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0):
     for t in traffic:
         parts = [t] + list(t.get("trailers") or ())
         for p in parts:
+            if not _same_level(ego_y, p, cfg):
+                continue
             lon, lat = to_ego(x, z, heading, p["x"], p["z"])
             if lon <= 0.0 or lon > cfg["horizon_m"]:
                 continue
@@ -428,12 +449,15 @@ def lead_in_lane(traffic, x, z, heading, cfg, lane_offset=0.0):
 
 
 def lane_clearance(traffic, x, z, heading, speed, half_w, center_lat,
-                   behind_m, ahead_m, fast_back_m=0.0, closing_mps=3.0):
+                   behind_m, ahead_m, fast_back_m=0.0, closing_mps=3.0,
+                   ego_y=None, level_tol_m=3.0):
     """目标车道(中心 center_lat、半宽 half_w,车体系)在 [-behind_m, ahead_m] 内是否无车,
     以及后方 fast_back_m 内是否有同向快车逼近。-> (bool, 原因或 None)。"""
     for t in traffic:
         parts = [t] + list(t.get("trailers") or ())
         for p in parts:
+            if not _same_level(ego_y, p, {"level_tol_m": level_tol_m}):
+                continue
             lon, lat = to_ego(x, z, heading, p["x"], p["z"])
             if abs(lat - center_lat) > half_w:
                 continue
@@ -689,7 +713,7 @@ class Overtake:
         return max(1.2, oc["lane_change_len_m"] / max(speed, 3.0))
 
     def update(self, x, z, heading, speed, traffic, cfg, lanes, v_free,
-               why_light, arriving, d_sharp, e, dt, rear_extra=0.0):
+               why_light, arriving, d_sharp, e, dt, rear_extra=0.0, ego_y=None):
         """每拍调用 -> (target, 说明)。target=0 表示右车道, -lane_width 表示左车道。
         e: 本车相对基础路线的带符号横向偏移(右正)。"""
         oc = cfg.get("overtake") or {}
@@ -724,7 +748,7 @@ class Overtake:
             if speed < oc["min_speed_mps"] or v_free < oc["min_speed_mps"]:
                 self.why = "车速未达高速门槛"
                 return 0.0, self.why
-            lead, gap = lead_in_lane(traffic, x, z, heading, fc, -e)
+            lead, gap = lead_in_lane(traffic, x, z, heading, fc, -e, ego_y=ego_y)
             if lead is None or gap is None:
                 self.why = "本车道无前车"
                 return 0.0, self.why
@@ -738,7 +762,7 @@ class Overtake:
             ok, why = lane_clearance(
                 traffic, x, z, heading, speed, oc["clear_half_width_m"], center,
                 oc["clear_behind_m"] + rear_extra, oc["clear_ahead_m"],
-                oc["fast_back_m"], oc["closing_mps"])
+                oc["fast_back_m"], oc["closing_mps"], ego_y=ego_y)
             if not ok:
                 self.why = why
                 return 0.0, self.why
@@ -1012,7 +1036,8 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
         ov_target, _ov_why = overtake.update(
             x, z, heading, speed, traffic, cfg, lanes, v_free,
             why_light, arriving_now, d_sharp, e_now,
-            dt if dt is not None else 1.0, rear_extra=rear_extra)
+            dt if dt is not None else 1.0, rear_extra=rear_extra,
+            ego_y=(place[1] if len(place) >= 3 else None))
         ov_label = overtake.label() or ""
         if ov_label:
             # 当前阶段目标车道中心(相对基础路线,右正):左 -lw,右 0
@@ -1063,8 +1088,9 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
         fc_eff["min_gap_m"] = fc_eff["min_gap_m"] + gap_add
         fc_eff["emergency_gap_m"] = fc_eff["emergency_gap_m"] + gap_add * 0.5
         fc_eff["horizon_m"] = max(fc_eff["horizon_m"], fc_eff["min_gap_m"] + 40.0)
+    ego_y = place[1] if len(place) >= 3 else None
     v_follow, why_follow, gap_follow = follow_speed_limit(
-        traffic, x, z, heading, speed, fc_eff, lane_offset=lane_off)
+        traffic, x, z, heading, speed, fc_eff, lane_offset=lane_off, ego_y=ego_y)
     # 弯道/匝道上再沿参考路线投影探测一次:车体系矩形会把弯过去之后的前车当旁车道,
     # 取两者更保守的限速(间距按更小的那个)。超车变道时参考线仍是原车道,
     # 投影会把原车道慢车误判成本车道前车,此时只用带 lane_offset 的车体系探测。
@@ -1072,7 +1098,7 @@ def plan(state, pts, sems, traffic, cfg, mppi=None, overtake=None, lanes=None, d
         v_route, why_route, gap_route = INF, None, None
     else:
         v_route, why_route, gap_route = follow_speed_limit_route(
-            traffic, pts, i, speed, fc_eff, lane_offset=lane_off)
+            traffic, pts, i, speed, fc_eff, lane_offset=lane_off, ego_y=ego_y)
     if v_route < v_follow:
         v_follow, why_follow = v_route, why_route
         gap_follow = gap_route

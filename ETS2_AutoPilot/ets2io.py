@@ -120,6 +120,7 @@ PARAM_LIMITS = {
     "follow.a_brake_mps2": (0.5, 8.0),
     "follow.same_dir_dot": (-1.0, 1.0),
     "follow.ego_front_m": (0.0, 10.0),
+    "follow.level_tol_m": (0.5, 20.0),
     "takeover.input_steer_threshold": (0.01, 1.0),
     "takeover.input_pedal_threshold": (0.01, 1.0),
     "trailer.a_lat_scale": (0.2, 1.5),

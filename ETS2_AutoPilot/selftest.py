@@ -1222,6 +1222,26 @@ def main():
     f6 = refuel.find_gas_on_route(rpts, [], 0, max_lat_m=20.0)
     ck("路线顺路找加油站:没有加油站 -> None", f6 is None, repr(f6))
 
+    # 高架桥/下穿道:平面重合但高差 7.6m 的车不能算前车
+    car_low = veh(20.0, lat=0.0, speed=0.0)
+    car_low["y"] = 41.75
+    v_lvl, why_lvl, gap_lvl = control.follow_speed_limit(
+        [car_low], 0, 0, 0.0, 15.0, FC, ego_y=49.32)
+    ck("跟车高度过滤:桥下 7.6m 的车忽略(不刹车)", v_lvl == control.INF and gap_lvl is None,
+       "v=%s why=%s" % (v_lvl, why_lvl))
+    car_same = dict(car_low, y=50.0)
+    v_same, why_same, gap_same = control.follow_speed_limit(
+        [car_same], 0, 0, 0.0, 15.0, FC, ego_y=49.32)
+    ck("跟车高度过滤:同层车照常跟车", v_same < control.INF and gap_same is not None,
+       "v=%.1f gap=%s" % (v_same, gap_same))
+    # 没有 y 数据时不误过滤
+    noy = veh(30.0, speed=10.0)
+    noy.pop("y", None)
+    v_noy, _, gap_noy = control.follow_speed_limit(
+        [noy], 0, 0, 0.0, 15.0, FC, ego_y=49.32)
+    ck("跟车高度过滤:无 y 数据不过滤", v_noy < control.INF and gap_noy is not None,
+       "v=%.1f gap=%s" % (v_noy, gap_noy))
+
     # Runner._maybe_refuel 端到端:用假 TT/Readers + 临时 gas 文件跑一遍
     class _RefTT:
         def __init__(self, fuel, rng):

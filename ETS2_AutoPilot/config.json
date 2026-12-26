@@ -140,7 +140,9 @@
     "emergency_gap_m": 4.0,
     "a_brake_mps2": 2.5,
     "same_dir_dot": 0.5,
-    "ego_front_m": 3.0
+    "ego_front_m": 3.0,
+    "level_tol_m": 3.0,
+    "_comment": "跟车:level_tol_m 为高度容差(米),高架桥/立交/下穿道上平面重合但高差超过它的车不算同车道前车。"
   },
   "trailer": {
     "_comment": "本车带挂车:从 TruckTel trailer.#.connected / trailer.#.world.placement 自动识别(已连接才生效)。a_lat_scale 横向加速度上限缩放、cap_scale 最高车速缩放、follow_gap_add_m 跟车最小间距加量、max_hitch_deg 折角告警阈值(超过按 0.6 倍限速)。path_check 运动学挂车路径检查:沿前方 path_horizon_m 按 length_m(含前后悬 front/rear_overhang_m,鞍座在牵引车尾 hitch_behind_m 处)推演挂车车尾轨迹,车尾两角超出 lane_half_m 时把牵引车参考线向弯道外侧平滑让线(增益 path_gain,最多 path_shift_max_m)。",
